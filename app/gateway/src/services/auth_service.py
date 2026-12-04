@@ -4,16 +4,22 @@ from datetime import datetime, timedelta
 
 from argon2 import PasswordHasher
 from argon2.exceptions import VerifyMismatchError
-from jwt import PyJWT, DecodeError
-
 from database.accounts import Account
 from database.base import DataBaseEntityNotExists
 from exceptions.service_exception_models import ConflictError, ErrorType, UnauthorizedError, \
     ServiceException
+from jwt import PyJWT, DecodeError
+from jwt import PyJWT, InvalidTokenError
 from models.account_models import AccountData, AccountCreateData, AccountEncodeData
+from models.account_role import AccountRole
 from models.auth_models import LoginData, AuthResponseData, RefreshData, RegistrationData
+from datetime import datetime, timedelta, timezone
+from jwt import PyJWT, InvalidTokenError
+
+from models.account_role import AccountRole
 from utils.config import CONFIG
 from utils.logger import create_logger
+
 
 JWT = PyJWT()
 
@@ -52,22 +58,14 @@ class AuthService:
     @staticmethod
     async def verify_token(token: str) -> AccountEncodeData:
         try:
-            result = await AuthService.check_token(token, CONFIG.auth.ACCESS_SECRET_KEY)
-            return result
-        except DecodeError:
-            log.error(f"Неверный токен")
-            raise UnauthorizedError(type=ErrorType.INVALID_TOKEN, message="Неверный токен")
+            return await AuthService.check_token(token, CONFIG.auth.ACCESS_SECRET_KEY)
 
-        except ServiceException as e:
-            raise e
+        except InvalidTokenError as e:
+            raise UnauthorizedError(type=ErrorType.INVALID_TOKEN, message="Неверный токен") from e
 
     @staticmethod
     async def check_token(token: str, key: str) -> AccountEncodeData:
-        user_data = await AuthService.decode_token(token, secret_key=key)
-        if user_data.endDate < datetime.now():
-            log.error("Токен access просрочен")
-            raise UnauthorizedError(type=ErrorType.INVALID_TOKEN, message="Токен access просрочен")
-        return user_data
+        return await AuthService.decode_token(token, secret_key=key)
 
     @staticmethod
     async def login(login_data: LoginData) -> AuthResponseData:
@@ -76,7 +74,7 @@ class AuthService:
                 login_data.login)  # Может вызвать DataBaseEntityNotExists если нет логина
             await AuthService.verify_password(login_data.password, bd_account.hashed_password)
 
-            data_to_token = AccountData(id=bd_account.id, name=bd_account.name, surname=bd_account.surname)
+            data_to_token = AccountData(id=bd_account.id, name=bd_account.name, surname=bd_account.surname, role=AccountRole(bd_account.role))
             access = await AuthService.encode_to_token(data_to_token, CONFIG.auth.ACCESS_TOKEN_EXPIRE_MINUTES,
                                                        secret_key=CONFIG.auth.ACCESS_SECRET_KEY)
             refresh = await AuthService.encode_to_token(data_to_token, CONFIG.auth.REFRESH_TOKEN_EXPIRE_DAYS * 24 * 60,
@@ -106,16 +104,14 @@ class AuthService:
             if token_fields != db_fields:
                 raise UnauthorizedError(type=ErrorType.INVALID_TOKEN, message="Неверный токен")
 
-            data_to_token = AccountData(id=user_data.id, name=user_data.name, surname=user_data.surname)
+            data_to_token = AccountData(id=db_account.id, name=db_account.name, surname=db_account.surname, role=AccountRole(db_account.role))
             access = await AuthService.encode_to_token(data_to_token, CONFIG.auth.ACCESS_TOKEN_EXPIRE_MINUTES,
                                                        secret_key=CONFIG.auth.ACCESS_SECRET_KEY)
             refresh = await AuthService.encode_to_token(data_to_token, CONFIG.auth.REFRESH_TOKEN_EXPIRE_DAYS * 24 * 60,
                                                         secret_key=CONFIG.auth.REFRESH_SECRET_KEY)
-        except (DecodeError,
-                DataBaseEntityNotExists) as e:  # ошибка декодирования | отсутствие аккаунта в бд (прислали поддельный токен)
-            log.error(f"Неверный токен")
-            raise UnauthorizedError(type=ErrorType.INVALID_TOKEN, message="Неверный токен",
-                                    details={"raw_exception": e.message}) from e
+        except (InvalidTokenError, DataBaseEntityNotExists) as e:
+            log.error("Неверный токен")
+            raise UnauthorizedError(type=ErrorType.INVALID_TOKEN, message="Неверный токен") from e
 
         except ServiceException as e:
             raise e
@@ -126,32 +122,34 @@ class AuthService:
 
     @staticmethod
     async def encode_to_token(data: AccountData, expire: int, secret_key: str) -> str:
-        start_date = datetime.now()
+        start_date = datetime.now(timezone.utc)
         end_date = start_date + timedelta(minutes=expire)
 
-        data_dict = data.model_dump()
+        data_dict = data.model_dump(mode="json")
         data_dict["startDate"] = start_date.isoformat()
         data_dict["endDate"] = end_date.isoformat()
+        data_dict["iat"] = start_date
+        data_dict["exp"] = end_date
 
-        return JWT.encode(
-            payload=data_dict,
-            key=secret_key,
-            algorithm=CONFIG.auth.ALGORITHM
-        )
+        return JWT.encode(payload=data_dict, key=secret_key, algorithm=CONFIG.auth.ALGORITHM)
 
     @staticmethod
     async def decode_token(token: str, secret_key: str) -> AccountEncodeData:
-        result = JWT.decode(
-            jwt=token,
-            key=secret_key,
-            algorithms=CONFIG.auth.ALGORITHM
-        )
-        return AccountEncodeData(
-            result["id"],
-            result["name"],
-            result["surname"],
-            datetime.fromisoformat(result["startDate"]),
-            datetime.fromisoformat(result["endDate"]))
+        try:
+            result = JWT.decode(jwt=token, key=secret_key, algorithms=[CONFIG.auth.ALGORITHM],
+                                options={"require": ["exp", "iat", "id", "role"]})
+
+            return AccountEncodeData(
+                id=int(result["id"]),
+                name=result["name"],
+                surname=result["surname"],
+                startDate=datetime.fromtimestamp(result["iat"], tz=timezone.utc),
+                endDate=datetime.fromtimestamp(result["exp"], tz=timezone.utc),
+                role=AccountRole(result["role"]),
+            )
+
+        except (KeyError, ValueError, TypeError, OverflowError, OSError) as exc:
+            raise InvalidTokenError("Invalid token payload") from exc
 
     @staticmethod
     async def hash_password(password: str) -> str:

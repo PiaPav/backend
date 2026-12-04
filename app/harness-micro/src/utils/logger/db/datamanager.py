@@ -17,10 +17,7 @@ DB_URL = f"postgresql+asyncpg://{CONFIG.db.user}:{CONFIG.db.password}@{CONFIG.db
 
 class DatabaseManager:
     def __init__(self, url: str, echo: bool = False):
-        self.engine = create_async_engine(url,
-                                          echo=echo,
-                                          future=True,
-                                          poolclass=NullPool)
+        self.engine = create_async_engine(url, echo=echo, future=True, poolclass=NullPool, hide_parameters=True)
         self.session_factory = async_sessionmaker(
             self.engine,
             expire_on_commit=False,

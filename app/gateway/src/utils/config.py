@@ -90,6 +90,7 @@ class Config:
     email: ConfigEmail
     redis: ConfigRedis
     postbox: ConfigPostbox
+    harness_db: ConfigDB | None = None
 
 
 def load_config() -> Config:
@@ -115,6 +116,16 @@ def load_config() -> Config:
             password=os.environ["POSTGRES_PASSWORD"],
             echo=os.environ.get("POSTGRES_ECHO", "false").lower() in ["true", "1", "yes", 1]
         ),
+        harness_db=ConfigDB(
+            host=os.environ.get("HARNESS_DB_HOST", "postgres"),
+            port=int(os.environ.get("HARNESS_DB_PORT", 5432)),
+            name=os.environ.get("HARNESS_DB_NAME", "harness_db"),
+            user=os.environ["HARNESS_DB_USER"],
+            password=os.environ["HARNESS_DB_PASSWORD"],
+            echo=os.environ.get(
+                "HARNESS_DB_ECHO", "false"
+            ).lower() in ("true", "1", "yes"),
+        ) if os.environ.get("HARNESS_DB_USER") else None,
         broker=ConfigBroker(
             host=os.environ.get("RABBIT_HOST", "localhost"),
             queue_task=os.environ.get("RABBIT_QUEUE_TASKS", "tasks"),

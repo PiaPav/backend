@@ -34,9 +34,11 @@ class RecordingLog:
     def __init__(self):
         self.records = []
         self.flushes = 0
+        self.raw_responses = []
 
     def _record(self, level, **kwargs):
         self.records.append((level, kwargs["event"], json.loads(kwargs["description"])))
+        self.raw_responses.append((kwargs["event"], kwargs.get("raw_response")))
 
     def info(self, **kwargs): self._record("INFO", **kwargs)
     def warning(self, **kwargs): self._record("WARNING", **kwargs)
@@ -163,6 +165,7 @@ def test_happy_path_logs_branches_tool_final_and_lifecycle(tmp_path, records):
         "issues_count": 0, "strengths_count": 0,
     }
     assert {key: final_log[2][key] for key in expected_result_metadata} == expected_result_metadata
+    assert ("Финальный ответ принят", FINAL_JSON) in records.raw_responses
 
 
 def test_premature_stop_logs_branch_and_sends_correction(tmp_path, records):
@@ -318,6 +321,7 @@ def test_final_answer_failures_have_distinct_events(tmp_path, records, final, ev
         "prompt_cache_hit_tokens": 2, "prompt_cache_miss_tokens": 11,
     }
     assert "SECRET-PAYLOAD" not in json.dumps(failure_log[2])
+    assert (event, final.choices[0].message.content) in records.raw_responses
 
 
 def test_tool_error_is_warning_and_metadata_does_not_leak_secrets(tmp_path, records):

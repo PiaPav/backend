@@ -135,6 +135,7 @@ class Orchestrator(OrchestratorInterface):
                == FinishReasonType.insufficient_system_resource
                and retries < self.max_provider_retries):
             log.warning(unique_id=unique_id, event="Повтор запроса к провайдеру",
+                        raw_response=answer.model_dump_json(),
                         description=self._answer_log_metadata(
                             answer, phase=phase, attempt=retries + 1))
             await asyncio.sleep(delay)
@@ -143,6 +144,7 @@ class Orchestrator(OrchestratorInterface):
             delay = min(delay * 2, 32)
         if answer.choices[0].finish_reason == FinishReasonType.insufficient_system_resource:
             log.error(unique_id=unique_id, event="Исчерпаны повторы запроса к провайдеру",
+                      raw_response=answer.model_dump_json(),
                       description=self._answer_log_metadata(
                           answer, phase=phase, attempts=retries))
             raise ProviderUnavailable("Провайдер перегружен, попробуй перезапустить позже", answer.model_dump())
@@ -151,22 +153,23 @@ class Orchestrator(OrchestratorInterface):
     def _raise_terminal_error(self, answer, unique_id: int, phase: str) -> None:
         reason = answer.choices[0].finish_reason
         metadata = self._answer_log_metadata(answer, phase=phase)
+        raw_response = answer.model_dump_json()
         if reason == FinishReasonType.length:
-            log.error(unique_id=unique_id, event="Превышен лимит генерации", description=metadata)
+            log.error(unique_id=unique_id, event="Превышен лимит генерации", description=metadata, raw_response=raw_response)
             raise GenerationLengthExceeded(
                 "Генерация ответа остановлена из-за лимита токенов / контекстного окна",
                 answer.model_dump(),
             )
         if reason == FinishReasonType.content_filter:
-            log.error(unique_id=unique_id, event="Сработал фильтр содержимого", description=metadata)
+            log.error(unique_id=unique_id, event="Сработал фильтр содержимого", description=metadata, raw_response=raw_response)
             raise ContentFilterTriggered(
                 "Сработал фильтр, продолжать обработку запроса невозможно", answer.model_dump()
             )
         if reason == FinishReasonType.aborted:
-            log.warning(unique_id=unique_id, event="Генерация прервана", description=metadata)
+            log.warning(unique_id=unique_id, event="Генерация прервана", description=metadata, raw_response=raw_response)
             raise GenerationAborted("Генерация прервана, попробуй перезапустить позже", answer.model_dump())
         log.error(unique_id=unique_id, event="Неизвестная причина завершения генерации",
-                  description=metadata)
+                  description=metadata, raw_response=raw_response)
         raise HarnessError("Неизвестная причина завершения генерации", answer.model_dump())
 
     def _limit_result(self, task: TaskInfo) -> ToolResult:
@@ -232,6 +235,7 @@ class Orchestrator(OrchestratorInterface):
                 if choice.finish_reason == FinishReasonType.stop:
                     if task.count_tool_calls == 0 and task.current_iteration < self.max_iterations:
                         log.warning(unique_id=unique_id, event="Преждевременная остановка анализа",
+                                    raw_response=answer.model_dump_json(),
                                     description=self._answer_log_metadata(answer))
                         prompt = self.message_validator.create_message(
                             "Перед финальным ответом подтверди гипотезы с помощью инструментов."
@@ -247,6 +251,7 @@ class Orchestrator(OrchestratorInterface):
                                                             "limit": self.max_iterations},
                                                            separators=(",", ":")))
                     log.info(unique_id=unique_id, event="Анализ завершён моделью",
+                             raw_response=answer.model_dump_json(),
                              description=self._answer_log_metadata(answer))
                     return await self._finalize(session, unique_id)
 
@@ -255,10 +260,12 @@ class Orchestrator(OrchestratorInterface):
 
                 if not choice.message.tool_calls:
                     log.warning(unique_id=unique_id, event="Получен пустой список вызовов инструментов",
+                                raw_response=answer.model_dump_json(),
                                 description=self._answer_log_metadata(answer))
                     return await self._finalize(session, unique_id)
 
                 log.info(unique_id=unique_id, event="Получены вызовы инструментов",
+                         raw_response=answer.model_dump_json(),
                          description=self._answer_log_metadata(answer))
 
                 tool_messages = await self._execute_calls(
@@ -347,24 +354,28 @@ class Orchestrator(OrchestratorInterface):
         choice = answer.choices[0]
         if choice.finish_reason != FinishReasonType.stop:
             log.error(unique_id=unique_id, event="Финальный ответ завершён нештатно",
-                       description=self._answer_log_metadata(answer, phase="finalize"))
+                      raw_response=answer.model_dump_json(),
+                      description=self._answer_log_metadata(answer, phase="finalize"))
             raise FinalAnswerAbsent("Не удалось получить финальный JSON", answer.model_dump())
         content = choice.message.content
         if not content or not content.strip():
             log.error(unique_id=unique_id, event="Получен пустой финальный ответ",
-                       description=self._answer_log_metadata(answer, phase="finalize"))
+                      raw_response=answer.model_dump_json(),
+                      description=self._answer_log_metadata(answer, phase="finalize"))
             raise FinalAnswerAbsent("LLM вернула пустой JSON-ответ", answer.model_dump())
         try:
             analysis = LLMAnalysis.model_validate_json(content)
         except Exception as exc:
             log.error(unique_id=unique_id, event="Ошибка валидации финального ответа",
-                       description=self._answer_log_metadata(
+                      raw_response=answer.model_dump_json(),
+                      description=self._answer_log_metadata(
                            answer, phase="finalize", exception_type=type(exc).__name__,
                        ))
             raise
         result = analysis.model_dump_json()
         log.info(unique_id=unique_id, event="Финальный ответ принят",
-                  description=self._answer_log_metadata(
+                 raw_response=answer.model_dump_json(),
+                 description=self._answer_log_metadata(
                       answer, phase="finalize",
                       serialized_utf8_size=len(result.encode("utf-8")),
                       issues_count=len(analysis.issues),

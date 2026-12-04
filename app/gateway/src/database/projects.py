@@ -7,6 +7,8 @@ from database.accounts import Account
 from database.base import SQLBase, DataBaseEntityNotExists
 from database.datamanager import DataManager
 from models.project_models import ProjectCreateData, ProjectStatus
+from database.api_keys import ApiKey, ApiKeyProject
+from exceptions.service_exception_models import ErrorType, UnauthorizedError
 
 
 class Project(SQLBase):
@@ -24,15 +26,31 @@ class Project(SQLBase):
     error: Mapped[str | None] = mapped_column(Text, nullable=True)
 
     @staticmethod
-    async def create_project(create_data: ProjectCreateData, author_id: int) -> "Project":
+    async def create_project(create_data: ProjectCreateData, author_id: int,
+                             api_key_id: int | None = None) -> "Project":
         async with DataManager.session() as session:
+            if api_key_id is not None:
+                query = select(ApiKey.id).where(ApiKey.id == api_key_id, ApiKey.account_id == author_id)
+                key_id = await session.scalar(query)
+
+                if key_id is None:
+                    raise UnauthorizedError(type=ErrorType.INVALID_API_KEY, message="API-ключ недействителен")
+
             project = Project(
-                author_id=author_id, name=create_data.name,
-                repository_url=create_data.repository_url, branch=create_data.branch,
-                status=ProjectStatus.PENDING.value, correlation_id=str(uuid4()),
+                author_id=author_id,
+                name=create_data.name,
+                repository_url=create_data.repository_url,
+                branch=create_data.branch,
+                status=ProjectStatus.PENDING.value,
+                correlation_id=str(uuid4()),
             )
+
             session.add(project)
             await session.flush()
+
+            if api_key_id is not None:
+                session.add(ApiKeyProject(api_key_id=api_key_id, project_id=project.id))
+
             return project
 
     @staticmethod

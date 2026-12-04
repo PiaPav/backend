@@ -28,6 +28,7 @@ class DBHandler(logging.Handler):
                 type=record.levelname,
                 event=message["event"],
                 description=message["description"],
+                raw_response=getattr(record, "raw_response", None),
             )
 
             self.queue.append(data)
@@ -53,11 +54,9 @@ class DBHandler(logging.Handler):
                 # loop can retry it.
                 raise
 
+
             except Exception as exc:
-                print(
-                    f"Failed to save log to DB: {exc}",
-                    file=sys.stdout,
-                )
+                print(f"Failed to save log to DB: {type(exc).__name__}", file=sys.stdout)
 
             finally:
                 if not asyncio.current_task().cancelling():
@@ -111,14 +110,14 @@ class CustomLogger:
         )
 
     # ---- внутреннее ----
-    def _log_event(self, level: int, unique_id: int, event: str,
-                   description: str, **kwargs):
-        msg = json.dumps(
-            {"unique_id": unique_id, "event": event, "description": description},
-            ensure_ascii=False,
-        )
-        # stacklevel=3: _log_event -> info -> вызывающий код
-        self._logger.log(level, msg, stacklevel=3, **kwargs)
+    def _log_event(self, level: int, unique_id: int, event: str, description: str, *, raw_response: str | None = None,
+                   **kwargs):
+        msg = json.dumps({"unique_id": unique_id, "event": event, "description": description}, ensure_ascii=False)
+
+        extra = dict(kwargs.pop("extra", None) or {})
+        extra["raw_response"] = raw_response
+
+        self._logger.log(level, msg, stacklevel=3, extra=extra, **kwargs)
 
     # ---- публичный API ----
     def debug(self, unique_id: int, event: str, description: str, **kwargs):

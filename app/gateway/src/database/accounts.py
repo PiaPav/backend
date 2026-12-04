@@ -1,12 +1,13 @@
 from typing import Optional
 
-from sqlalchemy import String, select
+from sqlalchemy import String, select, CheckConstraint
 from sqlalchemy.ext.asyncio.session import AsyncSession
 from sqlalchemy.orm import Mapped, mapped_column
 
 from database.base import SQLBase, DataBaseEntityNotExists
 from database.datamanager import DataManager
 from models.account_models import AccountCreateData, AccountPatchData
+from models.account_role import AccountRole
 from utils.logger import create_logger
 
 log = create_logger("AccountDB")
@@ -15,6 +16,9 @@ log = create_logger("AccountDB")
 class Account(SQLBase):
     """Аккаунты пользователей"""
     __tablename__ = "accounts"
+    __table_args__ = (
+        CheckConstraint("role IN ('user', 'admin')", name="ck_accounts_role"),
+    )
 
     id: Mapped[int] = mapped_column(primary_key=True)
     name: Mapped[str] = mapped_column(String(250))
@@ -22,6 +26,8 @@ class Account(SQLBase):
     login: Mapped[str] = mapped_column(String(200))
     hashed_password: Mapped[str] = mapped_column(String(200))
     email: Mapped[str] = mapped_column(String(250), nullable=True, default=None)
+    role: Mapped[str] = mapped_column(String(16), nullable=False, default=AccountRole.USER.value,
+                                      server_default=AccountRole.USER.value)
 
     @staticmethod
     async def create_account(create_data: AccountCreateData) -> "Account":

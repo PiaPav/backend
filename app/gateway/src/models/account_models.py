@@ -3,6 +3,7 @@ from datetime import datetime
 from enum import Enum
 from typing import Optional
 
+from models.account_role import AccountRole
 from pydantic import BaseModel
 
 
@@ -12,19 +13,14 @@ class AccountFullData(BaseModel):
     surname: str
     login: str
     email: str | None
+    role: AccountRole = AccountRole.USER
 
 
 class AccountData(BaseModel):
     id: int
     name: str
     surname: str
-
-
-class AccountCreateData(BaseModel):
-    name: str
-    surname: str
-    login: str
-    hashed_password: str
+    role: AccountRole = AccountRole.USER
 
 
 @dataclass
@@ -34,6 +30,14 @@ class AccountEncodeData:
     surname: str
     startDate: datetime
     endDate: datetime
+    role: AccountRole = AccountRole.USER
+
+
+class AccountCreateData(BaseModel):
+    name: str
+    surname: str
+    login: str
+    hashed_password: str
 
 
 class AccountPatchData(BaseModel):

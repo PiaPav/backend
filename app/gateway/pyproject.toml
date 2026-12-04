@@ -12,6 +12,7 @@ dependencies = [
     "fastapi>=0.118.0",
     "httpx>=0.28.1",
     "pyjwt[crypto]>=2.10.1",
+    "pytest>=9.2.0",
     "python-dotenv>=1.1.1",
     "sqlalchemy>=2.0.43",
     "uvicorn>=0.37.0",

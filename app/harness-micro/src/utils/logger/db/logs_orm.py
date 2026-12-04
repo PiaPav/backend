@@ -15,6 +15,7 @@ class LogData(BaseModel):
     type: Literal["DEBUG", "INFO", "WARNING", "ERROR", "CRITICAL"]
     event: str
     description: str
+    raw_response: str | None = None
 
 
 def _extract_llm_usage(description: str | None) -> dict[str, Any]:
@@ -65,6 +66,7 @@ class HarnessLogs(SQLBase):
     type: Mapped[str] = mapped_column(String(16), nullable=False)
     event: Mapped[str] = mapped_column(String(256))
     description: Mapped[str] = mapped_column(Text)
+    raw_response: Mapped[str | None] = mapped_column(Text, nullable=True)
 
     # --- новые поля ---
     llm_model: Mapped[str | None] = mapped_column(String(64))
@@ -83,6 +85,7 @@ class HarnessLogs(SQLBase):
                               type=data.type,
                               event=data.event,
                               description=data.description,
+                              raw_response=data.raw_response,
                               **_extract_llm_usage(data.description))
 
             session.add(log)
