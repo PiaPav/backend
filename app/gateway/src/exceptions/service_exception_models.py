@@ -16,6 +16,10 @@ class ErrorType(Enum):
     INVALID_PASSWORD = "INVALID_PASSWORD"  # 401
     INVALID_LOGIN = "INVALID_LOGIN" # 401
     PROJECT_NO_RIGHT_OR_NOT_FOUND = "PROJECT_NO_RIGHT_OR_NOT_FOUND"  # 404
+    INVALID_API_KEY = "INVALID_API_KEY"
+    API_KEY_NOT_FOUND = "API_KEY_NOT_FOUND"
+    AMBIGUOUS_AUTH = "AMBIGUOUS_AUTH"
+    ACCESS_DENIED = "ACCESS_DENIED"
 
 
 class ErrorDetails(BaseModel):
@@ -54,3 +58,6 @@ class ConflictError(ServiceException):
 
 class InternalServerError(ServiceException):
     status_code = 500
+
+class ForbiddenError(ServiceException):
+    status_code = 403

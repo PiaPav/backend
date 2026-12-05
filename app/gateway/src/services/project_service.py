@@ -13,7 +13,7 @@ from database.base import DataBaseEntityNotExists
 from database.projects import Project
 from exceptions.service_exception_models import NotFoundError, ErrorType
 from infrastructure.git_repo_downloader import download_git_repo
-from models.account_models import AccountEncodeData
+from models.auth_context import AuthContext
 from models.project_models import (
     ProjectData, ProjectCreateData, ProjectDataLite, ProjectListDataLite
 )
@@ -30,9 +30,9 @@ RESULTS_ROOT = Path("/data/results")
 class ProjectService:
 
     @staticmethod
-    async def create_project(user_data: AccountEncodeData,
-                             create_data: ProjectCreateData) -> ProjectData:
-        project = await Project.create_project(create_data=create_data, author_id=user_data.id)
+    async def create_project(user_data: AuthContext, create_data: ProjectCreateData) -> ProjectData:
+        project = await Project.create_project(create_data=create_data, author_id=user_data.id,
+                                               api_key_id=user_data.api_key_id)
         source_path = SOURCES_ROOT / project.correlation_id
 
         try:
@@ -73,7 +73,7 @@ class ProjectService:
         return await ProjectService.get_project_by_id(user_data, project.id)
 
     @staticmethod
-    async def get_project_by_id(user_data: AccountEncodeData, project_id: int) -> ProjectData:
+    async def get_project_by_id(user_data: AuthContext, project_id: int) -> ProjectData:
         try:
             project = await Project.get_project_by_id(project_id, user_data.id)
 
@@ -93,7 +93,7 @@ class ProjectService:
         return data
 
     @staticmethod
-    async def get_projects_by_account_id(user_data: AccountEncodeData) -> ProjectListDataLite:
+    async def get_projects_by_account_id(user_data: AuthContext) -> ProjectListDataLite:
         total, projects = await Project.get_project_list_by_account_id(user_data.id)
         return ProjectListDataLite(
             total=total,

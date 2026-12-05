@@ -89,4 +89,36 @@ ERROR_DESCRIPTIONS = {
             "details": "---"
         }
     },
+    ErrorType.INVALID_API_KEY: {
+        "status_code": 401,
+        "content": {
+            "type": ErrorType.INVALID_API_KEY,
+            "message": "API-ключ недействителен",
+            "details": None
+        }
+    },
+    ErrorType.API_KEY_NOT_FOUND: {
+        "status_code": 404,
+        "content": {
+            "type": ErrorType.API_KEY_NOT_FOUND,
+            "message": "API-ключ не найден",
+            "details": None
+        }
+    },
+    ErrorType.AMBIGUOUS_AUTH: {
+        "status_code": 400,
+        "content": {
+            "type": ErrorType.AMBIGUOUS_AUTH,
+            "message": "Передано несколько способов аутентификации",
+            "details": None
+        }
+    },
+    ErrorType.ACCESS_DENIED: {
+        "status_code": 403,
+        "content": {
+            "type": ErrorType.ACCESS_DENIED,
+            "message": "Недостаточно прав доступа",
+            "details": None
+        }
+    },
 }

@@ -1,0 +1,237 @@
+<!doctype html>
+<html lang="ru">
+<head>
+    <meta charset="utf-8">
+    <meta name="viewport" content="width=device-width,initial-scale=1">
+    <title>Harness Log Viewer</title>
+    <style>
+        :root{color-scheme:dark;--bg:#10141c;--panel:#19212d;--line:#303b4b;--text:#e5eaf2;--muted:#9caabd;--accent:#83b4ff}*{box-sizing:border-box}body{margin:0;background:var(--bg);color:var(--text);font:14px system-ui,sans-serif}main{max-width:1800px;margin:auto;padding:24px}header,.toolbar,.tabs,.pagination{display:flex;align-items:center;gap:10px;flex-wrap:wrap}header h1{font-size:24px;margin:0;flex:1}button,input,select{font:inherit;color:inherit;background:#121923;border:1px solid var(--line);border-radius:6px;padding:8px 10px}button{cursor:pointer}button:hover,button.active{border-color:var(--accent);color:var(--accent)}button:disabled{opacity:.4;cursor:default}label{display:grid;gap:5px;color:var(--muted);font-size:12px}label.inline{display:flex;align-items:center;gap:6px}input[type=checkbox]{accent-color:var(--accent)}.tabs{margin:22px 0 12px}.panel{background:var(--panel);border:1px solid var(--line);border-radius:9px;padding:14px;margin-bottom:14px}.filters{display:grid;grid-template-columns:repeat(auto-fit,minmax(165px,1fr));gap:12px}.filters input,.filters select{width:100%;min-width:0}.levels{display:flex;gap:8px;flex-wrap:wrap;align-items:center}.toolbar{margin-top:14px}.muted{color:var(--muted)}.grow{flex:1}.table-wrap{overflow:auto;max-height:70vh;border:1px solid var(--line);border-radius:8px}table{border-collapse:collapse;width:100%;font-size:13px;white-space:nowrap}th,td{padding:10px 12px;text-align:left;border-bottom:1px solid var(--line)}th{position:sticky;top:0;background:#222c3a;z-index:1}th button{border:0;background:none;padding:0;text-align:left;font-weight:600}tbody tr:hover{background:#202b39}td.num{text-align:right;font-variant-numeric:tabular-nums}td.event{white-space:normal;min-width:230px;max-width:480px}td.INFO, .ok{color:#69d4a5}td.WARNING{color:#f3c66a}td.ERROR,td.CRITICAL,.error{color:#ff8f98}.pagination{margin-top:14px;justify-content:flex-end}pre{white-space:pre-wrap;overflow-wrap:anywhere;background:#10141c;border:1px solid var(--line);padding:14px;border-radius:6px;max-height:55vh;overflow:auto}dialog{background:var(--panel);color:var(--text);border:1px solid var(--line);border-radius:10px;width:min(900px,95vw);max-height:90vh}dialog::backdrop{background:#0009}dialog h2{font-size:18px;margin:0}.detail-grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(190px,1fr));gap:12px;margin-top:15px}.detail-grid div{overflow-wrap:anywhere}.detail-grid small{display:block;color:var(--muted)}#status{min-height:20px;margin:8px 0}fieldset{border:1px solid var(--line);border-radius:6px;padding:8px;margin:0}legend{color:var(--muted);font-size:12px}[hidden]{display:none!important}@media(max-width:650px){main{padding:12px}header h1{width:100%;flex:auto}.filters{grid-template-columns:repeat(2,minmax(0,1fr))}}
+        #loginPanel{max-width:400px;margin:12vh auto;padding:26px}#loginPanel h1{margin:0 0 8px}#loginForm{display:grid;gap:14px}#loginForm input{width:100%}#loginError{min-height:20px;margin:0}
+    </style>
+</head>
+<body>
+<section id="loginPanel" class="panel"><h1>PiaPav Admin</h1>
+    <p class="muted">Harness Log Viewer · доступ администратора</p>
+    <form id="loginForm"><label>Логин<input id="loginName" autocomplete="username" required></label><label>Пароль<input
+            id="loginPassword" type="password" autocomplete="current-password" required></label>
+        <button id="signIn" type="submit">Войти</button>
+        <p id="loginError" class="error" role="status"></p></form>
+</section>
+<main id="viewer" hidden>
+    <header><h1>Harness Log Viewer</h1><label class="inline"><input id="auto" type="checkbox"> Автообновление (10
+        с)</label>
+        <button id="refresh">Обновить</button>
+        <button id="logout">Выйти</button>
+    </header>
+    <div class="tabs">
+        <button id="runsTab" class="active">Запуски</button>
+        <button id="logsTab">Все логи</button>
+    </div>
+    <form id="filters" class="panel">
+        <div id="fields" class="filters"></div>
+        <fieldset id="levelsBox" hidden>
+            <legend>Уровни логирования</legend>
+            <div class="levels" id="levels"></div>
+        </fieldset>
+        <div class="toolbar">
+            <button type="submit">Применить</button>
+            <button type="button" id="reset">Сбросить</button>
+            <span class="grow"></span><label class="inline">На странице <select id="limit">
+            <option>25</option>
+            <option selected>50</option>
+            <option>100</option>
+            <option>200</option>
+        </select></label></div>
+    </form>
+    <div id="status" role="status" class="muted" aria-live="polite"></div>
+    <div class="table-wrap">
+        <table>
+            <thead id="head"></thead>
+            <tbody id="body"></tbody>
+        </table>
+    </div>
+    <div class="pagination"><span id="pageInfo" class="muted"></span>
+        <button id="prev">Назад</button>
+        <button id="next">Вперёд</button>
+    </div>
+</main>
+<dialog id="detail">
+    <header><h2 id="detailTitle">Запись</h2><span class="grow"></span>
+        <button id="closeDetail">Закрыть</button>
+    </header>
+    <div id="detailFields" class="detail-grid"></div>
+    <section id="jsonSection">
+        <div class="toolbar"><strong>Description</strong><span class="grow"></span>
+            <button id="copy">Копировать</button>
+        </div>
+        <pre id="json"></pre>
+    </section>
+    <section id="rawSection" hidden>
+        <div class="toolbar"><strong>Raw response</strong><span class="grow"></span>
+            <button id="loadRaw">Загрузить</button>
+            <button id="copyRaw" disabled>Копировать оригинал</button>
+            <label class="inline"><input type="checkbox" id="prettyRaw">Форматировать JSON</label></div>
+        <pre id="rawText"></pre>
+    </section>
+    <div class="toolbar">
+        <button id="openLogs">Логи запуска</button>
+    </div>
+</dialog>
+<script>
+    'use strict';
+    const $ = id => document.getElementById(id);
+    const api = '/v1/admin/harness';
+    const common = [['unique_id','Unique ID','text'],['date_from','С (локальное время)','datetime-local'],['date_to','По (локальное время)','datetime-local'],['llm_model','LLM model','text']];
+    const fields = {runs:[...common,['has_errors','Ошибки','select']],logs:[...common,['id','ID записи','number'],['event','Событие','text'],['description','Description','text'],['finish_reason','Finish reason','text'],...['prompt_tokens','completion_tokens','total_tokens'].flatMap(k => [[k+'_min',k+' min','number'],[k+'_max',k+' max','number']])]};
+    const tokenCols = [['prompt_tokens','Prompt'],['completion_tokens','Completion'],['total_tokens','Total'],['prompt_cache_hit_tokens','Cache hit'],['prompt_cache_miss_tokens','Cache miss']];
+    const columns = {runs:[['unique_id','Unique ID'],['started_at','Начало UTC'],['finished_at','Конец UTC'],['duration_seconds','Сек.'],['completed','Завершён',false],['log_count','События'],['llm_calls','LLM'],['tool_calls','Tools'],...tokenCols,['cache_hit_rate','Hit %',false],['warning_count','Warn'],['error_count','Error'],['models','Модели',false],['last_event','Последнее событие',false]],logs:[['id','ID'],['unique_id','Unique ID'],['date','Время UTC'],['type','Level'],['event','Событие'],['llm_model','Модель'],['finish_reason','Finish reason'],...tokenCols,['created_at','Created at'],['description','JSON',false]]};
+    const numeric = new Set(['id','duration_seconds','log_count','llm_calls','tool_calls','warning_count','error_count','cache_hit_rate',...tokenCols.map(c=>c[0])]);
+    const levels = ['DEBUG','INFO','WARNING','ERROR','CRITICAL'];
+    const state = {mode:'runs',page:1,limit:50,sort:'started_at',order:'desc',filters:new URLSearchParams(),total:0};
+    let request = null, sequence = 0, timer = null, selected = null;
+    let accessToken = null, authGeneration = 0, rawController = null;
+    function endSession(message='') {
+        ++authGeneration; accessToken=null; ++sequence; ++rawSequence;
+        request?.abort(); request=null; rawController?.abort(); rawController=null;
+        clearInterval(timer); timer=null; $('auto').checked=false;
+        if($('detail').open) $('detail').close();
+        selected=null; rawValue=null;
+        for(const id of ['body','head','detailFields']) $(id).replaceChildren();
+        for(const id of ['json','rawText','detailTitle','status','pageInfo']) $(id).textContent='';
+        state.mode='runs'; state.page=1; state.sort='started_at'; state.order='desc'; state.total=0; state.filters=new URLSearchParams(); buildFilters();
+        $('viewer').hidden=true; $('loginPanel').hidden=false; $('loginPassword').value=''; $('loginError').textContent=message; $('signIn').disabled=false;
+    }
+    async function adminFetch(url, options={}) {
+        if(!accessToken) throw new Error('Требуется вход');
+        const generation=authGeneration, headers=new Headers(options.headers);
+        headers.set('Authorization','Bearer '+accessToken);
+        const response=await fetch(url,{...options,headers,cache:'no-store',redirect:'error'});
+        if(generation!==authGeneration) throw new DOMException('Session changed','AbortError');
+        if(response.status===401||response.status===403) {
+            endSession(response.status===401?'Сессия истекла или недействительна. Войдите снова.':'Доступ разрешён только администраторам.');
+            throw new DOMException('Access denied','AbortError');
+        }
+        return response;
+    }
+    $('loginForm').onsubmit=async event=>{
+        event.preventDefault(); $('signIn').disabled=true; $('loginError').textContent='';
+        const generation=++authGeneration;
+        const payload={login:$('loginName').value,password:$('loginPassword').value}; $('loginPassword').value='';
+        try {
+            const response=await fetch('/v1/auth/login',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(payload),cache:'no-store',redirect:'error'});
+            if(!response.ok) throw new Error(response.status===401?'Неверный логин или пароль.':`Ошибка входа: HTTP ${response.status}`);
+            const data=await response.json(); if(generation!==authGeneration) return;
+            if(typeof data.access_token!=='string'||!data.access_token) throw new Error('Сервер не вернул access token');
+            accessToken=data.access_token;
+            const probe=await adminFetch(api+'/runs?limit=1');
+            if(!probe.ok) throw new Error(`Ошибка проверки доступа: HTTP ${probe.status}`);
+            if(generation!==authGeneration) return;
+            $('loginPanel').hidden=true; $('viewer').hidden=false; await load();
+        } catch(error) {if(generation===authGeneration) endSession(error.message);}
+        finally {if(generation===authGeneration) $('signIn').disabled=false;}
+    };
+    $('logout').onclick=()=>endSession();
+    function el(tag, text, cls) {const n = document.createElement(tag); if(text !== undefined) n.textContent = text; if(cls) n.className = cls; return n;}
+    function format(key,value) {
+        if(value === null || value === undefined) return '—';
+        if(key === 'completed') return value ? 'Да' : 'Не подтверждено';
+        if(Array.isArray(value)) return value.join(', ') || '—';
+        if(key === 'duration_seconds') return Number(value).toFixed(3);
+        if(key === 'cache_hit_rate') return Number(value).toFixed(2)+'%';
+        if(['date','started_at','finished_at'].includes(key)) return String(value).replace('T',' ').replace(/(?:Z|\+00:00)$/,'');
+        return String(value);
+    }
+    function buildFilters() {
+        $('fields').replaceChildren(); $('levels').replaceChildren(); $('levelsBox').hidden = state.mode !== 'logs';
+        for(const [key,title,type] of fields[state.mode]) {
+            const label = el('label',title); const input = el(type === 'select' ? 'select' : 'input'); input.name = key;
+            if(type === 'select') {for(const [v,t] of [['','Все'],['true','Есть'],['false','Нет']]) {const opt = el('option',t); opt.value=v; input.append(opt);}}
+            else {input.type = type; if(type === 'number') {input.step='1'; if(key !== 'id') input.min='0';} if(key === 'unique_id') input.inputMode='numeric';}
+            label.append(input); $('fields').append(label);
+        }
+        if(state.mode === 'logs') for(const level of levels) {const label=el('label',undefined,'inline'); const input=el('input'); input.type='checkbox'; input.name='levels'; input.value=level; label.append(input,document.createTextNode(level)); $('levels').append(label);}
+        $('runsTab').classList.toggle('active',state.mode==='runs'); $('logsTab').classList.toggle('active',state.mode==='logs');
+    }
+    function collect() {
+        const params = new URLSearchParams();
+        for(const [key,raw] of new FormData($('filters'))) {
+            const value=String(raw).trim(); if(!value) continue;
+            if(key==='unique_id' && !/^-?\d+$/.test(value)) throw new Error('Unique ID должен быть целым числом');
+            params.append(key,key==='date_from'||key==='date_to' ? new Date(value).toISOString() : value);
+        }
+        if(params.has('date_from') && params.has('date_to') && params.get('date_from') > params.get('date_to')) throw new Error('Начальная дата позже конечной');
+        for(const k of ['prompt_tokens','completion_tokens','total_tokens']) if(params.has(k+'_min')&&params.has(k+'_max')&&Number(params.get(k+'_min'))>Number(params.get(k+'_max'))) throw new Error('Некорректный диапазон '+k);
+        return params;
+    }
+    function buildHead() {
+        const tr=el('tr');
+        for(const [key,title,sortable] of columns[state.mode]) {const th=el('th'); if(sortable===false) th.textContent=title; else {const button=el('button',title+(state.sort===key?(state.order==='asc'?' ↑':' ↓'):'')); button.onclick=()=>{state.order=state.sort===key&&state.order==='desc'?'asc':'desc';state.sort=key;state.page=1;load();}; th.append(button);} tr.append(th);}
+        tr.append(el('th','Действия')); $('head').replaceChildren(tr);
+    }
+    let rawValue = null, rawSequence = 0;
+    function renderRaw() {
+        if(rawValue === null) return;
+        let text = rawValue;
+        if($('prettyRaw').checked) {try {text=JSON.stringify(JSON.parse(text),null,2);} catch {}}
+        $('rawText').textContent=text === '' ? '(пустая строка)' : text;
+    }
+    async function loadRaw() {
+        if(!accessToken||!selected) return; rawController?.abort(); const controller=new AbortController(); rawController=controller; const current=++rawSequence, id=selected.id;
+        $('loadRaw').disabled=true; $('copyRaw').disabled=true; $('rawText').textContent='Загрузка…';
+        try {
+            const response=await adminFetch(`${api}/logs/${id}/raw`,{signal:controller.signal});
+            if(!response.ok) throw new Error(`HTTP ${response.status}`);
+            const data=await response.json();
+            if(current!==rawSequence || !$('detail').open) return;
+            rawValue=data.raw_response;
+            if(rawValue===null) $('rawText').textContent='Сырой ответ отсутствует';
+            else {renderRaw(); $('copyRaw').disabled=false;}
+        } catch(error) {if(current===rawSequence && $('detail').open) $('rawText').textContent='Ошибка: '+error.message;}
+        finally {if(current===rawSequence) {$('loadRaw').disabled=false; rawController=null;}}
+    }
+    function showDetail(row) {
+        rawController?.abort(); rawController=null; ++rawSequence; rawValue=null; $('rawSection').hidden=state.mode==='runs'; $('rawText').textContent='Нажмите «Загрузить»'; $('loadRaw').disabled=false; $('copyRaw').disabled=true; $('copyRaw').textContent='Копировать оригинал'; $('prettyRaw').checked=false;
+        selected=row; $('detailTitle').textContent=state.mode==='runs'?'Запуск '+row.unique_id:'Лог #'+row.id;
+        $('detailFields').replaceChildren();
+        for(const [key,value] of Object.entries(row)) {if(key==='description') continue; const div=el('div'); div.append(el('small',key),el('span',format(key,value))); $('detailFields').append(div);}
+        $('jsonSection').hidden=state.mode==='runs'; let content=row.description??''; try {content=JSON.stringify(JSON.parse(content),null,2);} catch {} $('json').textContent=content; $('copy').textContent='Копировать';
+        $('detail').showModal();
+    }
+    function render(items) {
+        const body=$('body'); body.replaceChildren();
+        for(const row of items) {const tr=el('tr'); for(const [key] of columns[state.mode]) {const td=el('td',key==='description'?'Открыть →':format(key,row[key])); if(numeric.has(key)) td.classList.add('num'); if(key==='type'&&levels.includes(row.type)) td.classList.add(row.type); if(key==='event'||key==='last_event') td.classList.add('event'); if(key==='completed'&&row.completed) td.classList.add('ok'); if(key==='description') {td.textContent='';const b=el('button','JSON'); b.onclick=()=>showDetail(row);td.append(b);} tr.append(td);}
+            const td=el('td'); const detail=el('button','Детали'); detail.onclick=()=>showDetail(row); td.append(detail); if(state.mode==='runs') {const b=el('button','Логи'); b.style.marginLeft='6px'; b.onclick=()=>switchMode('logs',row.unique_id); td.append(b);} tr.append(td); body.append(tr);
+        }
+        if(!items.length) {const tr=el('tr');const td=el('td','Нет записей','muted');td.colSpan=columns[state.mode].length+1;tr.append(td);body.append(tr);}
+        const pages=Math.max(1,Math.ceil(state.total/state.limit)); $('pageInfo').textContent=`Страница ${state.page} / ${pages} · всего ${state.total}`; $('prev').disabled=state.page<=1; $('next').disabled=state.page>=pages;
+    }
+    async function load(automatic=false) {
+        if(!accessToken) return; if(automatic&&request) return; if(request) request.abort(); const controller=new AbortController(); request=controller; const current=++sequence;
+        const params=new URLSearchParams(state.filters); for(const k of ['page','limit','sort','order']) params.set(k,state[k]);
+        buildHead(); $('status').className='muted'; $('status').textContent='Загрузка…';
+        try {
+            const response=await adminFetch(`${api}/${state.mode}?${params}`,{signal:controller.signal});
+            if(!response.ok) {let message=`HTTP ${response.status}`; try {const body=await response.json(); if(body.detail) message+=': '+(typeof body.detail==='string'?body.detail:JSON.stringify(body.detail));} catch {} throw new Error(message);}
+            const data=await response.json(); if(current!==sequence) return;
+            state.total=data.total; const pages=Math.max(1,Math.ceil(state.total/state.limit)); if(state.page>pages) {state.page=pages;return load();}
+            render(data.items); $('status').textContent='Обновлено: '+new Date().toLocaleTimeString('ru-RU');
+        } catch(error) {if(error.name==='AbortError'||current!==sequence) return; $('status').className='error'; $('status').textContent='Ошибка загрузки: '+error.message; $('body').replaceChildren(); $('pageInfo').textContent=''; $('prev').disabled=true; $('next').disabled=true;}
+        finally {if(current===sequence) request=null;}
+    }
+    function switchMode(mode,uniqueId) {
+        state.mode=mode; state.page=1; state.sort=mode==='runs'?'started_at':'date';state.order='desc';state.filters=new URLSearchParams();buildFilters();
+        if(uniqueId!==undefined) {$('filters').elements.namedItem('unique_id').value=String(uniqueId);state.filters.set('unique_id',String(uniqueId));} $('body').replaceChildren(); $('pageInfo').textContent='';load();
+    }
+    $('filters').onsubmit=e=>{e.preventDefault();try{state.filters=collect();state.page=1;load();}catch(error){$('status').className='error';$('status').textContent=error.message;}};
+    $('reset').onclick=()=>switchMode(state.mode); $('runsTab').onclick=()=>switchMode('runs');$('logsTab').onclick=()=>switchMode('logs');
+    $('limit').onchange=()=>{state.limit=Number($('limit').value);state.page=1;load();}; $('prev').onclick=()=>{if(state.page>1){state.page--;load();}}; $('next').onclick=()=>{if(state.page*state.limit<state.total){state.page++;load();}};
+    $('refresh').onclick=()=>load(); $('auto').onchange=()=>{clearInterval(timer);if($('auto').checked)timer=setInterval(()=>{if(!document.hidden)load(true);},10000);};
+    $('closeDetail').onclick=()=>$('detail').close(); $('openLogs').onclick=()=>{const id=selected.unique_id;$('detail').close();switchMode('logs',id);};
+    $('copy').onclick=async()=>{try{await navigator.clipboard.writeText($('json').textContent);$('copy').textContent='Скопировано';}catch{$('copy').textContent='Выделите текст вручную';}};
+    $('loadRaw').onclick=loadRaw; $('prettyRaw').onchange=renderRaw;
+    $('copyRaw').onclick=async()=>{if(rawValue===null)return;try{await navigator.clipboard.writeText(rawValue);$('copyRaw').textContent='Скопировано';}catch{$('copyRaw').textContent='Не удалось скопировать';}};
+    $('detail').addEventListener('close',()=>{if($('detail').open) return; ++rawSequence;rawController?.abort();rawController=null;rawValue=null;selected=null;$('rawText').textContent='';$('json').textContent='';$('detailFields').replaceChildren();});
+    buildFilters();
+</script>
+</body>
+</html>
