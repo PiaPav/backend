@@ -1,6 +1,6 @@
 from typing import Optional
 
-from sqlalchemy import String, select, CheckConstraint
+from sqlalchemy import String, select, CheckConstraint, BigInteger
 from sqlalchemy.ext.asyncio.session import AsyncSession
 from sqlalchemy.orm import Mapped, mapped_column
 
@@ -28,6 +28,7 @@ class Account(SQLBase):
     email: Mapped[str] = mapped_column(String(250), nullable=True, default=None)
     role: Mapped[str] = mapped_column(String(16), nullable=False, default=AccountRole.USER.value,
                                       server_default=AccountRole.USER.value)
+    monthly_token_limit: Mapped[int | None] = mapped_column(BigInteger, nullable=True)
 
     @staticmethod
     async def create_account(create_data: AccountCreateData) -> "Account":

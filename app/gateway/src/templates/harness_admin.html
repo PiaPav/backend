@@ -18,6 +18,7 @@
         <p id="loginError" class="error" role="status"></p></form>
 </section>
 <main id="viewer" hidden>
+    <section class="panel"><button id="accountsToggle">Аккаунты и лимиты</button><div id="accountsPanel" hidden><p id="accountsStatus"></p><div id="accountsList"></div></div></section>
     <header><h1>Harness Log Viewer</h1><label class="inline"><input id="auto" type="checkbox"> Автообновление (10
         с)</label>
         <button id="refresh">Обновить</button>
@@ -131,6 +132,7 @@
         finally {if(generation===authGeneration) $('signIn').disabled=false;}
     };
     $('logout').onclick=()=>endSession();
+    $('accountsToggle').onclick=async()=>{const panel=$('accountsPanel');panel.hidden=!panel.hidden;if(panel.hidden||!accessToken)return;try{const response=await adminFetch('/v1/admin/accounts');if(!response.ok)throw new Error(`HTTP ${response.status}`);const data=await response.json();$('accountsStatus').textContent=`Месяц ${data.month}`;const root=$('accountsList');root.replaceChildren();for(const account of data.accounts){const card=el('section');card.className='panel';card.append(el('strong',`${account.login} · ${account.name} ${account.surname} (${account.role})`));card.append(el('p',`Токены: ${account.used_tokens} / ${account.monthly_token_limit??'без лимита'} · остаток ${account.remaining_tokens??'∞'}`));const limit=el('input');limit.type='number';limit.min='0';limit.placeholder='Месячный лимит';limit.value=account.monthly_token_limit??'';const save=el('button','Сохранить лимит');save.onclick=async()=>{const value=limit.value===''?null:Number(limit.value);const r=await adminFetch(`/v1/admin/accounts/${account.id}/limit`,{method:'PUT',headers:{'Content-Type':'application/json'},body:JSON.stringify({monthly_token_limit:value})});if(!r.ok){$('accountsStatus').textContent='Не удалось сохранить лимит';return;} $('accountsToggle').click();$('accountsToggle').click();};card.append(limit,save);for(const project of account.projects)card.append(el('p',`Проект ${project.id}: ${project.name} · ${project.status} · ${project.used_tokens} токенов`));root.append(card);}}catch(error){$('accountsStatus').textContent='Ошибка: '+error.message;}};
     function el(tag, text, cls) {const n = document.createElement(tag); if(text !== undefined) n.textContent = text; if(cls) n.className = cls; return n;}
     function format(key,value) {
         if(value === null || value === undefined) return '—';

@@ -312,7 +312,7 @@ class HarnessHandler:
                 tenant_id=event.tenant_id, event_id=event.event_id,
                 content=result.content,
             )
-            output_event = self._make_completed_event(event, descriptor)
+            output_event = self._make_completed_event(event, descriptor, getattr(result, "unique_id", None))
             await self._idempotency.save_output(
                 key=key, claim_token=claim.claim_token,
                 output_event=output_event,
@@ -485,7 +485,7 @@ class HarnessHandler:
         return hashlib.sha256(canonical).hexdigest()
 
     def _make_completed_event(self, source: HarnessStart,
-                              descriptor: ArtifactDescriptor) -> dict[str, object]:
+                              descriptor: ArtifactDescriptor, unique_id: int | None = None) -> dict[str, object]:
         occurred_at = self._clock.now()
         if occurred_at.tzinfo is None or occurred_at.utcoffset() is None:
             raise ValueError("clock must return a timezone-aware datetime")
@@ -499,7 +499,7 @@ class HarnessHandler:
             "causation_id": source.event_id,
             "tenant_id": source.tenant_id,
             "producer": {"service": self._producer.service, "version": self._producer.version},
-            "payload": {"result": {
+            "payload": {**({"unique_id": unique_id} if unique_id is not None else {}), "result": {
                 "uri": descriptor.uri, "sha256": descriptor.sha256,
                 "size_bytes": descriptor.size_bytes,
                 "schema_version": descriptor.schema_version,

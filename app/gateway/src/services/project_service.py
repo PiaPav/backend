@@ -8,9 +8,12 @@ from urllib.parse import urlsplit, unquote
 from uuid import uuid4
 
 from fastapi import HTTPException
+from sqlalchemy import select
 
 from database.base import DataBaseEntityNotExists
 from database.projects import Project
+from database.accounts import Account
+from database.datamanager import DataManager
 from exceptions.service_exception_models import NotFoundError, ErrorType
 from infrastructure.git_repo_downloader import download_git_repo
 from models.auth_context import AuthContext
@@ -31,6 +34,21 @@ class ProjectService:
 
     @staticmethod
     async def create_project(user_data: AuthContext, create_data: ProjectCreateData) -> ProjectData:
+        account = await Account.get_account_by_id(user_data.id)
+        if account.monthly_token_limit is not None:
+            from services.harness_log_service import HarnessLogService
+            now = datetime.now(timezone.utc)
+            start = now.replace(day=1, hour=0, minute=0, second=0, microsecond=0)
+            end = start.replace(year=start.year + (start.month == 12), month=1 if start.month == 12 else start.month + 1)
+            async with DataManager.session() as session:
+                unique_ids = (await session.execute(
+                    select(Project.harness_unique_id).where(
+                        Project.author_id == user_data.id, Project.harness_unique_id.is_not(None)
+                    )
+                )).scalars().all()
+            usage = await HarnessLogService.account_usage(list(unique_ids), start, end)
+            if sum(usage.values()) >= account.monthly_token_limit:
+                raise HTTPException(status_code=429, detail="Monthly token limit reached")
         project = await Project.create_project(create_data=create_data, author_id=user_data.id,
                                                api_key_id=user_data.api_key_id)
         source_path = SOURCES_ROOT / project.correlation_id

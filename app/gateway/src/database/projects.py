@@ -1,6 +1,6 @@
 from uuid import uuid4
 
-from sqlalchemy import String, Text, ForeignKey, select
+from sqlalchemy import String, Text, ForeignKey, select, BigInteger
 from sqlalchemy.orm import Mapped, mapped_column
 
 from database.accounts import Account
@@ -22,6 +22,7 @@ class Project(SQLBase):
     commit_sha: Mapped[str | None] = mapped_column(String(64), nullable=True)
     status: Mapped[str] = mapped_column(String(20), default=ProjectStatus.PENDING.value)
     correlation_id: Mapped[str] = mapped_column(String(36), unique=True)
+    harness_unique_id: Mapped[int | None] = mapped_column(BigInteger, nullable=True, index=True)
     result_uri: Mapped[str | None] = mapped_column(Text, nullable=True)
     error: Mapped[str | None] = mapped_column(Text, nullable=True)
 
@@ -79,7 +80,7 @@ class Project(SQLBase):
             project.commit_sha = commit_sha
 
     @staticmethod
-    async def set_result(correlation_id: str, result_uri: str) -> bool:
+    async def set_result(correlation_id: str, result_uri: str, harness_unique_id: int | None = None) -> bool:
         async with DataManager.session() as session:
             result = await session.execute(
                 select(Project).where(Project.correlation_id == correlation_id)
@@ -89,6 +90,7 @@ class Project(SQLBase):
                 return False
 
             project.result_uri = result_uri
+            project.harness_unique_id = harness_unique_id
             project.status = ProjectStatus.COMPLETED.value
             project.error = None
             return True

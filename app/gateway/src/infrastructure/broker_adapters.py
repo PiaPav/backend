@@ -31,14 +31,15 @@ async def consume_result(event: dict) -> DeliveryDecision:
 
         correlation_id = event["correlation_id"]
         result_uri = event["payload"]["result"]["uri"]
+        unique_id = event["payload"].get("unique_id")
 
-        if not isinstance(correlation_id, str) or not isinstance(result_uri, str):
+        if not isinstance(correlation_id, str) or not isinstance(result_uri, str) or (unique_id is not None and type(unique_id) is not int):
             return DeliveryDecision.REJECT
 
     except (KeyError, TypeError):
         return DeliveryDecision.REJECT
 
-    updated = await Project.set_result(correlation_id, result_uri)
+    updated = await Project.set_result(correlation_id, result_uri, unique_id)
 
     if updated:
         log.info("Analysis completed: %s", correlation_id)

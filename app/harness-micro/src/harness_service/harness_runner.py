@@ -26,6 +26,7 @@ class HarnessRequest:
 @dataclass(frozen=True, slots=True)
 class HarnessResult:
     content: str
+    unique_id: int | None = None
 
 
 class HarnessRunner:
@@ -70,7 +71,7 @@ class HarnessRunner:
                 self._core.run_task(input_data),
                 timeout=self._timeout_seconds,
             )
-            return HarnessResult(content=content)
+            return HarnessResult(content=content, unique_id=task_id)
 
     @staticmethod
     def _make_task_id(tenant_id: str, event_id: str) -> int:

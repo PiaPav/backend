@@ -15,6 +15,17 @@ from models.harness_log_models import HarnessRawResponseData
 
 class HarnessLogService:
     @staticmethod
+    async def account_usage(unique_ids: list[int], start: datetime, end: datetime) -> dict[int, int]:
+        if HarnessDataManager is None or not unique_ids:
+            return {}
+        query = select(HarnessLogs.unique_id, func.coalesce(func.sum(HarnessLogs.total_tokens), 0)).where(
+            HarnessLogs.unique_id.in_(unique_ids), HarnessLogs.date >= start, HarnessLogs.date < end
+        ).group_by(HarnessLogs.unique_id)
+        async with HarnessDataManager.session() as session:
+            result = await session.execute(query)
+            return {int(unique_id): int(tokens) for unique_id, tokens in result.all()}
+
+    @staticmethod
     async def get_logs(filters: LogFilters) -> HarnessLogListData:
         if HarnessDataManager is None:
             raise RuntimeError("Harness database is not configured")
