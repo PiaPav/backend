@@ -47,22 +47,28 @@ benchmark проверяет их manifest и целостность, но не 
       безопасный staging и проверку целостности локального bundle.
     - [x] Построение профильного события `harness.start.v1` реализовано ранее,
       но больше не является обязательной частью целевого benchmark-run.
-    - [ ] Определить директорию загрузки предоставленных пользователем
-      артефактов и собрать из staged bundle прямые каталоги входа харнесса.
+    - [x] Определить runtime-директорию и собрать из staged bundle прямые
+      каталоги входа харнесса, включая write-once source index с корнем staged
+      source и повторную проверку целостности.
   - [x] Реализовать разрешение стартового контекста, toolset и бюджета в
     неизменяемую эффективную конфигурацию, включая строгий preflight профилей.
-    Runtime-применение выбора остаётся частью будущего запуска харнесса.
+    Direct composition применяет этот выбор к context, registry, budget и
+    runtime limits и связывает effective identity с technical envelope.
   - [ ] Запускать харнесс напрямую внутри процесса, без брокера и
     `HarnessHandler`, и сохранять конфигурацию, ответ, trace, usage и timings по
     единому `run_id`.
+    - [x] Реализовать прямую composition настоящих Core/Orchestrator/ToolsEngine
+      с инъецируемым connector, effective context/toolset/budget/limits,
+      безопасным technical envelope и write-once persistence.
+    - [ ] Добавить полный provider usage, tool trace и детальные timings.
   - [ ] Проверять технический lifecycle, лимиты, tool-контракты, `LLMAnalysis`
     и обязательные события логирования.
     - [x] Реализовать offline observable lifecycle через публичный
       `HarnessHandler`: save/publish, completed event, `LLMAnalysis`, безопасная
       классификация статуса и write-once technical envelope. Это вспомогательная
       реализация; broker lifecycle не входит в целевой benchmark.
-    - [ ] Перенести технические проверки на прямой запуск Core/Orchestrator без
-      event delivery, publisher и idempotency.
+    - [x] Перенести базовые технические проверки результата на прямой запуск
+      Core/Orchestrator без event delivery, publisher и idempotency.
     - [ ] Подключить реальные runtime telemetry лимитов, tool calls, provider
       metadata и обязательных событий логирования.
   - [ ] Реализовать детерминированное сопоставление findings с эталоном.
@@ -119,10 +125,9 @@ benchmark проверяет их manifest и целостность, но не 
 
 1. Согласовать директорию и формат передачи готового bundle для `import_cycle`,
    затем загрузить предоставленные пользователем graph/metrics-профили.
-2. Реализовать прямую benchmark composition Core/Orchestrator с локальными
-   каталогами профилей и source index, без брокера и `HarnessHandler`.
-3. Перенести technical envelope на прямой запуск и сохранять answer, trace,
-   usage и timings по единому `run_id`.
+2. Подключить к прямому runner полную безопасную runtime telemetry: provider
+   metadata/usage, tool trace, лимиты, финализацию и обязательные log events.
+3. Связать direct technical envelope с общим run result по единому `run_id`.
 4. Подключить автономное ядро LLM-судьи к результатам технически успешного
    runner, затем откалибровать rubric минимум на 20 вручную размеченных
    findings.
@@ -170,3 +175,13 @@ benchmark проверяет их manifest и целостность, но не 
   то же некритичное предупреждение AnyIO о совместимости с pytest 10.
   Этот technical runner проверяет ранее выбранный handler lifecycle; для
   актуальной границы требуется прямой runner без broker-related компонентов.
+- Для прямого offline runner итоговый адресный набор `test_direct_run.py` и
+  связанных configuration/store/schema-проверок выполнен через `pytest`: 159
+  тестов прошли без ошибок и пропусков; после model/runtime binding итоговый
+  адресный прогон составил 166 тестов. Полный набор `src/benchmarks/tests`
+  также прошёл: 308 тестов без ошибок и пропусков.
+  Проверены staged source и derived index, точные context/toolset/limits,
+  настоящий путь Core/Orchestrator/ToolsEngine с fake connector и GET-CONTENT,
+  безопасные статусы, schema и write-once persistence. Сеть и live LLM не
+  использовались. Остаются некритичное предупреждение AnyIO и шум попытки DB
+  logger подключиться к недоступной локальной БД.

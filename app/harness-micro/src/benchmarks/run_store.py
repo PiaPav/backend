@@ -5,11 +5,14 @@ from __future__ import annotations
 import json
 import os
 import stat
+import sys
+import uuid
 from pathlib import Path, PurePosixPath, PureWindowsPath
 
 import jsonschema
 
 from benchmarks.runners.technical_run import TechnicalRunEnvelope
+from benchmarks.runners.direct_run import DirectTechnicalEnvelope
 
 
 _WINDOWS_FORBIDDEN = frozenset('<>:"/\\|?*')
@@ -76,6 +79,27 @@ def _safe_cleanup(target: Path, output: Path, root: Path) -> None:
         pass
 
 
+def _rename_directory_no_replace(source: Path, target: Path) -> None:
+    """Atomically publish a directory while refusing an existing destination."""
+    if sys.platform == "linux":
+        import ctypes
+
+        library = ctypes.CDLL(None, use_errno=True)
+        renameat2 = getattr(library, "renameat2", None)
+        if renameat2 is None:
+            raise OSError("atomic no-replace directory publication is unavailable")
+        result = renameat2(-100, os.fsencode(source), -100, os.fsencode(target), 1)
+        if result != 0:
+            error = ctypes.get_errno()
+            if error == 17:
+                raise FileExistsError("direct technical run already exists")
+            raise OSError(error, os.strerror(error), str(target))
+        return
+    if target.exists() or target.is_symlink():
+        raise FileExistsError("direct technical run already exists")
+    source.rename(target)
+
+
 def save_technical_run(envelope: TechnicalRunEnvelope, runs_root: Path) -> Path:
     """Validate and exclusively create ``<runs_root>/<run_id>/technical_run.json``."""
     if not isinstance(envelope, TechnicalRunEnvelope):
@@ -127,4 +151,43 @@ def save_technical_run(envelope: TechnicalRunEnvelope, runs_root: Path) -> Path:
         raise
 
 
-__all__ = ["save_technical_run"]
+def save_direct_technical_run(envelope: DirectTechnicalEnvelope, runs_root: Path) -> Path:
+    """Validate and write a direct envelope without changing the legacy store API."""
+    if not isinstance(envelope, DirectTechnicalEnvelope):
+        raise TypeError("envelope must be a DirectTechnicalEnvelope")
+    _validate_run_id(envelope.run_id)
+    runs_root = Path(runs_root); _ordinary_directory(runs_root, "runs_root")
+    root = runs_root.resolve(strict=True); target = root / envelope.run_id
+    if target.parent != root: raise ValueError("direct run target escaped runs_root")
+    if target.exists() or target.is_symlink(): raise FileExistsError("direct technical run already exists")
+    payload = envelope.to_dict()
+    try:
+        schema = json.loads((Path(__file__).resolve().parent / "schemas" / "direct_technical_run.schema.json").read_text(encoding="utf-8"))
+        jsonschema.Draft202012Validator(schema).validate(payload)
+        encoded = (json.dumps(payload, ensure_ascii=False, sort_keys=True, separators=(",", ":"), allow_nan=False) + "\n").encode()
+    except (OSError, UnicodeError, json.JSONDecodeError, jsonschema.ValidationError) as error:
+        raise ValueError("invalid direct technical run envelope") from error
+    temporary = root / f".direct-run.{uuid.uuid4().hex}.tmp"
+    output = temporary / "direct_technical_run.json"; created = False
+    try:
+        temporary.mkdir(); created = True
+        if not _contained_ordinary(temporary, root, directory=True): raise ValueError("direct run directory escaped runs_root")
+        descriptor = os.open(output, os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0), 0o600)
+        try:
+            with os.fdopen(descriptor, "wb") as stream: descriptor = -1; stream.write(encoded)
+        finally:
+            if descriptor >= 0: os.close(descriptor)
+        if (not _contained_ordinary(temporary, root, directory=True)
+                or not _contained_ordinary(output, temporary.resolve(strict=True), directory=False)):
+            raise ValueError("direct run output escaped runs_root")
+        if output.read_bytes() != encoded:
+            raise ValueError("direct run output verification failed")
+        _rename_directory_no_replace(temporary, target)
+        created = False
+        return target / output.name
+    except Exception:
+        if created: _safe_cleanup(temporary, output, root)
+        raise
+
+
+__all__ = ["save_direct_technical_run", "save_technical_run"]

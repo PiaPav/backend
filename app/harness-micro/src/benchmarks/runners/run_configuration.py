@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import math
 from dataclasses import dataclass
 from pathlib import Path
 from types import MappingProxyType
@@ -34,6 +35,31 @@ def _freeze_mapping(value: Mapping[str, object]) -> Mapping[str, object]:
         else:
             frozen[key] = item
     return MappingProxyType(frozen)
+
+
+def _strict_json(value: object, context: str = "canonical_payload") -> None:
+    if isinstance(value, Mapping):
+        for key, item in value.items():
+            if type(key) is not str:
+                raise ValueError(f"{context} contains a non-string mapping key")
+            _strict_json(item, f"{context}.{key}")
+    elif isinstance(value, (list, tuple)):
+        for item in value:
+            _strict_json(item, context)
+    elif value is None or type(value) in (str, bool, int):
+        return
+    elif type(value) is float and math.isfinite(value):
+        return
+    else:
+        raise ValueError(f"{context} is not finite JSON data")
+
+
+def _json_plain(value: object) -> object:
+    if isinstance(value, Mapping):
+        return {key: _json_plain(item) for key, item in value.items()}
+    if isinstance(value, (list, tuple)):
+        return [_json_plain(item) for item in value]
+    return value
 
 
 @dataclass(frozen=True, slots=True)
@@ -67,6 +93,57 @@ class ResolvedRunConfiguration:
     required_metrics_profiles: tuple[str, ...]
     canonical_payload: Mapping[str, object]
     configuration_sha256: str
+
+
+def validate_effective_configuration(resolved: ResolvedRunConfiguration) -> bytes:
+    """Verify the canonical digest and every resolved field consumed by a run."""
+    if not isinstance(resolved, ResolvedRunConfiguration):
+        raise TypeError("resolved must be a ResolvedRunConfiguration")
+    payload = resolved.canonical_payload
+    _strict_json(payload)
+    try:
+        analyzer = payload["analyzer"]
+        provider = analyzer["provider"]  # type: ignore[index]
+        pricing = provider["pricing"]  # type: ignore[index]
+    except (KeyError, TypeError) as error:
+        raise ValueError("canonical payload has an invalid analyzer identity") from error
+    expected: dict[str, object] = {
+        "configuration": {
+            "id": resolved.configuration_id, "baseline_id": resolved.baseline_configuration_id,
+            "schema_version": resolved.baseline_schema_version, "version": resolved.configuration_version,
+            "variants_schema_version": resolved.variants_schema_version,
+            "variants_version": resolved.variants_version,
+            "models_schema_version": resolved.models_schema_version,
+            "models_version": resolved.models_version,
+        },
+        "repeats": resolved.repeats,
+        "analyzer": {"id": resolved.analyzer_id, "model": resolved.analyzer_model,
+                     "provider": {"url": resolved.provider_url, "api_key_env": resolved.api_key_env,
+                                  "pricing": pricing}},
+        "prompt": {"version": resolved.prompt_version, "sha256": resolved.prompt_sha256},
+        "context": {"id": resolved.context_id, "graph_profile_id": resolved.graph_profile_id,
+                    "metrics_profile_id": resolved.metrics_profile_id},
+        "toolset": {"id": resolved.toolset_id, "tools": list(resolved.tools)},
+        "tool_budget": resolved.tool_budget,
+        "limits": {"max_tool_calls": resolved.limits.max_tool_calls,
+                   "max_iterations": resolved.limits.max_iterations,
+                   "max_start_context_size": resolved.limits.max_start_context_size,
+                   "max_provider_retries": resolved.limits.max_provider_retries,
+                   "timeout_seconds": resolved.limits.timeout_seconds},
+        "temperature": resolved.temperature, "temperature_status": resolved.temperature_status,
+        "required_profiles": {"graph": list(resolved.required_graph_profiles),
+                              "metrics": list(resolved.required_metrics_profiles)},
+    }
+    if _json_plain(payload) != expected:
+        raise ValueError("canonical payload does not match resolved run configuration")
+    try:
+        canonical = json.dumps(_json_plain(payload), ensure_ascii=False, sort_keys=True, separators=(",", ":"),
+                               allow_nan=False).encode("utf-8")
+    except (TypeError, ValueError) as error:
+        raise ValueError("canonical payload is not serializable JSON") from error
+    if hashlib.sha256(canonical).hexdigest() != resolved.configuration_sha256:
+        raise ValueError("resolved configuration SHA-256 mismatch")
+    return canonical
 
 
 def _variant(config: BenchmarkConfig, configuration_id: str) -> VariantConfig | None:
@@ -171,4 +248,5 @@ def validate_required_profiles(resolved: ResolvedRunConfiguration,
         raise ValueError("staged bundle lacks required profiles: " + ", ".join(details))
 
 
-__all__ = ["ResolvedRunConfiguration", "resolve_run_configuration", "validate_required_profiles"]
+__all__ = ["ResolvedRunConfiguration", "resolve_run_configuration", "validate_effective_configuration",
+           "validate_required_profiles"]

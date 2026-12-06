@@ -5,7 +5,8 @@ from types import MappingProxyType, SimpleNamespace
 import pytest
 
 from benchmarks.config import load_config
-from benchmarks.runners import resolve_run_configuration, validate_required_profiles
+from benchmarks.runners import (resolve_run_configuration, validate_effective_configuration,
+                                validate_required_profiles)
 
 
 def test_resolves_baseline_complete_effective_configuration() -> None:
@@ -24,6 +25,7 @@ def test_resolves_baseline_complete_effective_configuration() -> None:
     assert resolved.required_graph_profiles == ("canonical.full", "aggregate.overview")
     assert resolved.required_metrics_profiles == ("metrics.full", "metrics.overview")
     assert len(resolved.configuration_sha256) == 64
+    assert validate_effective_configuration(resolved)
 
 
 @pytest.mark.parametrize("configuration_id,field,expected", [
@@ -42,6 +44,7 @@ def test_resolves_every_variant_type_by_baseline_inheritance(
     assert getattr(resolved, field) == expected
     assert resolved.repeats == 3
     assert resolved.analyzer_id == "production-primary"
+    assert validate_effective_configuration(resolved)
 
 
 @pytest.mark.parametrize("configuration_id,graph_profile,metrics_profile", [
@@ -188,3 +191,15 @@ def test_result_and_nested_collections_are_immutable() -> None:
         resolved.canonical_payload["repeats"] = 1
     with pytest.raises(TypeError):
         resolved.canonical_payload["configuration"]["id"] = "changed"
+
+
+@pytest.mark.parametrize("nonfinite", [float("nan"), float("inf"), float("-inf")])
+def test_effective_validation_rejects_nonfinite_canonical_or_effective_values(nonfinite: float) -> None:
+    resolved = resolve_run_configuration(load_config(), "baseline")
+    payload = dict(resolved.canonical_payload)
+    payload["temperature"] = nonfinite
+
+    with pytest.raises(ValueError, match="not finite JSON data"):
+        validate_effective_configuration(replace(resolved, canonical_payload=payload))
+    with pytest.raises(ValueError, match="does not match"):
+        validate_effective_configuration(replace(resolved, temperature=nonfinite))

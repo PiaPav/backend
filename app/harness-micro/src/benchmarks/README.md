@@ -57,6 +57,21 @@ write-once в `runs/<run_id>/technical_run.json`. Этот контур не и�
 LLM, не заменяет штатную materialization и пока не собирает недоступные через
 публичный runner provider usage и tool trace.
 
+`runners/direct_input.py`, `direct_composition.py` и `direct_run.py` образуют
+целевой прямой offline-контур без `HarnessHandler`, broker, materializer,
+publisher и completion event. Контур повторно проверяет staged bundle, создаёт
+write-once source index с корнем staged source, применяет точные context,
+toolset, tool budget и runtime limits, после чего запускает настоящие
+`Core`/`Orchestrator`/`ToolsEngine` с инъецируемым connector. Результат
+валидируется как `LLMAnalysis` и сохраняется в отдельном безопасном technical
+envelope со статусом `passed`, `failed` или `infrastructure_error`.
+
+Для context-вариантов benchmark-owned adapter выбирает профиль по его реальному
+ID и не подменяет compact/architecture данные под overview-ID. Validator и
+engine получают один отфильтрованный registry. Текущий direct envelope ещё не
+собирает полный provider usage, tool trace и обязательные события логирования;
+это остаётся следующим приращением Этапа 3.
+
 ## Автономное ядро Этапа 4a
 
 - `evaluators/judge_client.py` реализует явный async lifecycle, ограниченные
