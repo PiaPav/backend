@@ -151,15 +151,21 @@ def save_technical_run(envelope: TechnicalRunEnvelope, runs_root: Path) -> Path:
         raise
 
 
+def _direct_run_target(run_id: str, runs_root: Path) -> Path:
+    _validate_run_id(run_id)
+    runs_root = Path(runs_root); _ordinary_directory(runs_root, "runs_root")
+    root = runs_root.resolve(strict=True); target = root / run_id
+    if target.parent != root: raise ValueError("direct run target escaped runs_root")
+    if target.exists() or target.is_symlink(): raise FileExistsError("direct technical run already exists")
+    return target
+
+
 def save_direct_technical_run(envelope: DirectTechnicalEnvelope, runs_root: Path) -> Path:
     """Validate and write a direct envelope without changing the legacy store API."""
     if not isinstance(envelope, DirectTechnicalEnvelope):
         raise TypeError("envelope must be a DirectTechnicalEnvelope")
-    _validate_run_id(envelope.run_id)
-    runs_root = Path(runs_root); _ordinary_directory(runs_root, "runs_root")
-    root = runs_root.resolve(strict=True); target = root / envelope.run_id
-    if target.parent != root: raise ValueError("direct run target escaped runs_root")
-    if target.exists() or target.is_symlink(): raise FileExistsError("direct technical run already exists")
+    target = _direct_run_target(envelope.run_id, runs_root)
+    root = target.parent
     payload = envelope.to_dict()
     try:
         schema = json.loads((Path(__file__).resolve().parent / "schemas" / "direct_technical_run.schema.json").read_text(encoding="utf-8"))

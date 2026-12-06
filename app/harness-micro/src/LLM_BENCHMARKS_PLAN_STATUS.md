@@ -36,6 +36,8 @@ benchmark проверяет их manifest и целостность, но не 
   - [ ] Подготовить для каждого проекта машиночитаемый `benchmark.yml`.
   - [ ] Принять от пользователя и разместить готовые графовые и метрические
     профили проектов.
+    - [x] Принять локальный bundle `import_cycle` для baseline: проверены
+      manifest, целостность, staged source и доступность нужных профилей.
   - [ ] Проверить manifest, hashes, fingerprints, версии и покрытие профилей,
     необходимых baseline и вариантам.
   - [ ] Вручную подтвердить locations, evidence и запрещённые утверждения
@@ -60,6 +62,9 @@ benchmark проверяет их manifest и целостность, но не 
     - [x] Реализовать прямую composition настоящих Core/Orchestrator/ToolsEngine
       с инъецируемым connector, effective context/toolset/budget/limits,
       безопасным technical envelope и write-once persistence.
+    - [x] Связать карточку, локальный bundle и прямую composition в одном
+      запуске. Подтвердить офлайн-проход `import_cycle` с `GET-GRAPH`,
+      `GET-CONTENT`, закрытием сессии и сохранением результата.
     - [ ] Добавить полный provider usage, tool trace и детальные timings.
   - [ ] Проверять технический lifecycle, лимиты, tool-контракты, `LLMAnalysis`
     и обязательные события логирования.
@@ -123,8 +128,8 @@ benchmark проверяет их manifest и целостность, но не 
 
 ## Ближайшие задачи
 
-1. Согласовать директорию и формат передачи готового bundle для `import_cycle`,
-   затем загрузить предоставленные пользователем graph/metrics-профили.
+1. Проверить локальный bundle `import_cycle` для остальных стартовых пар и
+   зафиксировать ручную сверку evidence карточки. Baseline уже принят офлайн.
 2. Подключить к прямому runner полную безопасную runtime telemetry: provider
    metadata/usage, tool trace, лимиты, финализацию и обязательные log events.
 3. Связать direct technical envelope с общим run result по единому `run_id`.
@@ -185,3 +190,14 @@ benchmark проверяет их manifest и целостность, но не 
   безопасные статусы, schema и write-once persistence. Сеть и live LLM не
   использовались. Остаются некритичное предупреждение AnyIO и шум попытки DB
   logger подключиться к недоступной локальной БД.
+- После интеграции пилота итоговый прогон `benchmarks/tests` через `pytest`
+  с `BENCHMARK_ACCEPT_LOCAL_EXPORT=1`: 327 прошли, без падений и пропусков,
+  включая локальный export `import_cycle`. Подтверждены оба направления `imports`
+  в `dependency.files`, чтение staged source, baseline-контекст, закрытие
+  сценарной сессии, валидация envelope и отказ при коллизиях до записей и
+  подключения. Live LLM и judge не запускались. Остаётся предупреждение AnyIO.
+- В более широком прогоне до финального исправления путей: 446 прошли, 22
+  не прошли. Все падения в существующих `harness_service/tests`: тестовые
+  ответы `SimpleNamespace` не реализуют `model_dump_json`, который вызывает
+  Orchestrator. Сбор всего `src` отдельно остановился на четырёх ошибках в
+  `tests/manual_tests`. Продуктовый код и ручные тесты не изменялись.

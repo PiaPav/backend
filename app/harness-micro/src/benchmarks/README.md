@@ -31,21 +31,17 @@ evaluator используют публичные контракты харне�
   событие `harness.start.v1`, совместимое с публичным `HarnessHandler`, но не
   запускают LLM или `Core`.
 
-Штатные graph/metrics-артефакты пилота ещё не зафиксированы и не подменяются
-написанными вручную fixtures. Поэтому весь Этап 2 и полный runner Этапа 3 пока
-не считаются завершёнными.
-
-Manifest описывает уже готовый producer export и не доказывает его
-происхождение. Staging не изменяет source index и не интерпретирует содержимое
-graph/metrics DTO: полную materialization и проверку DTO выполняет штатный
-`InputMaterializer` при реальном запуске.
+Локальный export пилота в `producer_exports/import_cycle/` прошёл офлайн-приёмку
+baseline, но не входит в репозиторий. Manifest описывает готовый producer export
+и не доказывает его происхождение. Staging не изменяет исходный source index и
+не строит профили; прямой контур проверяет используемые данные при подготовке
+входа и чтении инструментами.
 
 `runners/run_configuration.py` разрешает baseline и однофакторные варианты в
 неизменяемую эффективную конфигурацию, вычисляет её несекретный SHA-256 и до
 запуска строго проверяет наличие выбранных профилей в staged bundle. Для
 вариантов контекста обязательны полные профили и выбранная стартовая пара без
-fallback на overview. Этот слой пока не запускает harness и не заменяет штатную
-materialization или runtime-применение выбранных context и toolset.
+fallback на overview. Выбранные context и toolset применяет прямая composition.
 
 `runners/technical_run.py` выполняет один наблюдаемый offline-вызов через
 публичный `HarnessHandler` с инъецируемыми runner и materializer. Отдельный
@@ -65,6 +61,16 @@ toolset, tool budget и runtime limits, после чего запускает �
 `Core`/`Orchestrator`/`ToolsEngine` с инъецируемым connector. Результат
 валидируется как `LLMAnalysis` и сохраняется в отдельном безопасном technical
 envelope со статусом `passed`, `failed` или `infrastructure_error`.
+
+Асинхронный `benchmarks.runners.run_benchmark.run_benchmark(...)` связывает
+карточку и явно переданный manifest в один запуск. Он сверяет `project_id` с
+карточкой и проверяет точное совпадение путей и байтов staged source с её
+исходниками. Вызывающая сторона передаёт новый staging-каталог, существующие
+runtime и runs-каталоги, конфигурацию, идентификаторы запуска и connector.
+Конфликт выходных путей отклоняется до staging. Ошибки preflight не открывают
+LLM-сессию и не создают технический результат; уже подготовленный staging
+может остаться. Функция возвращает путь `runs/<run_id>/direct_technical_run.json`;
+существующий результат не перезаписывается.
 
 Для context-вариантов benchmark-owned adapter выбирает профиль по его реальному
 ID и не подменяет compact/architecture данные под overview-ID. Validator и
@@ -109,10 +115,22 @@ engine получают один отфильтрованный registry. Тек
 
 ## Проверка
 
-Из `app/harness-micro`:
+Из `app/harness-micro/src`:
 
 ```text
-.venv/Scripts/python.exe -m pytest src/benchmarks/tests -q
+../.venv/Scripts/python.exe -m pytest benchmarks/tests -q
 ```
 
 Тесты требуют `pytest`, `PyYAML` и `jsonschema`.
+
+Для приёмки локального export разместите его manifest по пути
+`benchmarks/producer_exports/import_cycle/manifest.json` и в PowerShell запустите:
+
+```powershell
+$env:BENCHMARK_ACCEPT_LOCAL_EXPORT = '1'
+& ../.venv/Scripts/python.exe -m pytest benchmarks/tests/test_run_benchmark.py -q -rs -k local_import_cycle_export_acceptance
+```
+
+Без флага или при отсутствии manifest эта проверка пропускается. С имеющимся
+export тест использует реальные инструменты графа и чтения исходника, но
+сценарный LLM-коннектор. Это не оценка качества модели; судья не вызывается.

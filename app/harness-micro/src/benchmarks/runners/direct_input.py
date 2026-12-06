@@ -21,6 +21,8 @@ from core_server.models.task_models import HarnessInputData
 from harness_service.harness_runner import HarnessRequest
 from tools_engine.models.source_index_model import SourceIndex
 
+DERIVED_SOURCE_INDEX_NAME = "source-index.json"
+
 _SHA = re.compile(r"[0-9a-f]{64}")
 _FILE_KEYS = {"relative_path", "name", "module", "sha256", "size_bytes", "encoding",
               "classes", "functions", "constants"}
@@ -287,7 +289,7 @@ def prepare_direct_input(bundle: StagedArtifactBundle, resolved: ResolvedRunConf
     validate_staged_bundle(bundle); validate_required_profiles(resolved, bundle)
     runtime = _ordinary_directory(Path(runtime_directory), "runtime_directory")
     raw, source_index_digest = _load_index(bundle)
-    derived = runtime / "source-index.json"
+    derived = runtime / DERIVED_SOURCE_INDEX_NAME
     if derived.exists() or derived.is_symlink(): raise FileExistsError("derived source index already exists")
     project = dict(raw["project"]); project["root"] = str(bundle.source_root.resolve(strict=True))  # type: ignore[arg-type]
     payload = dict(raw); payload["project"] = project
