@@ -5,6 +5,7 @@ import os
 import shutil
 from collections import defaultdict
 from pathlib import Path
+from types import SimpleNamespace
 from unittest.mock import AsyncMock
 
 import jsonschema
@@ -13,6 +14,7 @@ import pytest
 from benchmarks.config import load_config
 from benchmarks.runners import direct_composition
 from benchmarks.runners.direct_input import DERIVED_SOURCE_INDEX_NAME
+from benchmarks.runners.response_collector import ResponseCollector, ResponseObservation
 from benchmarks.runners.run_benchmark import run_benchmark
 from benchmarks.runners.run_configuration import resolve_run_configuration
 from benchmarks.tests.test_artifacts import PROJECT_FINGERPRINT, _write_opaque_export
@@ -146,6 +148,43 @@ def _script(args, *, graph=False, fail=False):
     session = Session()
     args["connector"].session = session
     return session
+
+
+def test_offline_runner_collects_returns_with_retry(generated, monkeypatch):
+    session = _script(generated)
+    start = session.send_start
+
+    async def busy(messages, tools):
+        answer = _answer("insufficient_system_resource", content="private provider text")
+        answer.usage.prompt_tokens = 13
+        answer.usage.total_tokens = 13
+        return answer
+
+    async def retry():
+        return await start(*session.send_start.await_args.args, **session.send_start.await_args.kwargs)
+
+    async def no_wait(delay):
+        assert delay == 2
+
+    session.send_start = AsyncMock(side_effect=busy)
+    session.retry_send = retry
+    monkeypatch.setattr(orchestrator, "asyncio", SimpleNamespace(
+        sleep=no_wait, CancelledError=asyncio.CancelledError,
+    ))
+    collector = ResponseCollector()
+    path = asyncio.run(run_benchmark(**generated, collector=collector))
+    _persisted(path, generated)
+    assert session.saw_source and session.closed
+    assert collector.snapshot() == (
+        ResponseObservation(1, "send_start", "insufficient_system_resource", 13, 0, 13),
+        ResponseObservation(2, "retry_send", "tool_calls", 0, 0, 0),
+        ResponseObservation(3, "send", "stop", 0, 0, 0),
+        ResponseObservation(4, "final_send", "stop", 0, 0, 0),
+    )
+    assert "private provider text" not in path.read_text(encoding="utf-8")
+    assert "prompt_tokens" not in path.read_text(encoding="utf-8")
+    with pytest.raises(ValueError, match="single-use"):
+        asyncio.run(run_benchmark(**generated, collector=collector))
 
 
 @pytest.mark.parametrize("fail", [False, True])

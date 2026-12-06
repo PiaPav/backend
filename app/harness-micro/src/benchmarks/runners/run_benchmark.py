@@ -9,6 +9,7 @@ from benchmarks.run_store import _direct_run_target, save_direct_technical_run
 from benchmarks.runners.direct_composition import build_direct_composition
 from benchmarks.runners.direct_input import DERIVED_SOURCE_INDEX_NAME, prepare_direct_input
 from benchmarks.runners.direct_run import DirectRunSpec, execute_direct_run
+from benchmarks.runners.response_collector import ResponseCollector
 from benchmarks.runners.run_configuration import resolve_run_configuration
 from llm_connector.interfaces.connector import LLMConnectorInterface
 
@@ -19,6 +20,7 @@ async def run_benchmark(
     run_id: str, tenant_id: str, event_id: str, repeat: int,
     staging_directory: Path, runtime_directory: Path, runs_root: Path,
     connector: LLMConnectorInterface, api_key: str,
+    collector: ResponseCollector | None = None,
 ) -> Path:
     """Return the persisted direct envelope path, not an in-memory run result.
 
@@ -27,7 +29,11 @@ async def run_benchmark(
     envelope; successfully staged inputs can remain for the caller to clean up.
     The manifest has no project ID; the explicit ID binds to the card and the
     staged source tree is checked independently of the producer fingerprint.
+    An opt-in collector is single-use, even if the run fails preflight or is
+    cancelled. Its snapshot contains only session calls that returned.
     """
+    if collector is not None:
+        collector._claim()
     try:
         card = load_project(project_dir)
     except (OSError, ValueError):
@@ -81,7 +87,11 @@ async def run_benchmark(
                          resolved.configuration_sha256, staged.project_fingerprint, repeat)
     # Also validates the exact selected/required context profiles and source index.
     prepared = prepare_direct_input(staged, resolved, runtime_directory)
-    composition = await build_direct_composition(resolved, connector=connector, api_key=api_key)
+    if collector is None:
+        composition = await build_direct_composition(resolved, connector=connector, api_key=api_key)
+    else:
+        composition = await build_direct_composition(resolved, connector=connector, api_key=api_key,
+                                                     collector=collector)
     envelope = await execute_direct_run(spec, prepared, composition)
     return save_direct_technical_run(envelope, runs_root)
 

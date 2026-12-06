@@ -9,6 +9,7 @@ from typing import Protocol, runtime_checkable
 
 from pydantic import ValidationError
 
+from benchmarks.runners.response_collector import ObservedConnector, ResponseCollector
 from benchmarks.runners.run_configuration import ResolvedRunConfiguration, validate_effective_configuration
 from core_server.logic.core import Core
 from core_server.logic.orchestrator import Orchestrator, log
@@ -117,7 +118,8 @@ class DirectComposition:
 
 
 async def build_direct_composition(resolved: ResolvedRunConfiguration, *, connector: LLMConnectorInterface,
-                                   api_key: str, concurrency: int = 1) -> DirectComposition:
+                                    api_key: str, concurrency: int = 1,
+                                    collector: ResponseCollector | None = None) -> DirectComposition:
     validate_effective_configuration(resolved)
     if not isinstance(connector, LLMConnectorInterface):
         raise TypeError("connector must implement LLMConnectorInterface")
@@ -132,9 +134,10 @@ async def build_direct_composition(resolved: ResolvedRunConfiguration, *, connec
     if any(name not in definitions for name in resolved.tools): raise ValueError("toolset contains an unknown tool")
     registry = tuple(definitions[name] for name in resolved.tools)
     validator = BenchmarkPromptValidator(resolved.prompt_path, resolved.prompt_sha256, registry,
-                                         resolved.graph_profile_id, resolved.metrics_profile_id)
+                                          resolved.graph_profile_id, resolved.metrics_profile_id)
     engine = ToolsEngine(registry)
-    orchestrator = BenchmarkOrchestrator(connector, engine, validator,
+    effective_connector = ObservedConnector(connector, collector) if collector is not None else connector
+    orchestrator = BenchmarkOrchestrator(effective_connector, engine, validator,
         max_tool_calls=resolved.tool_budget, max_iterations=resolved.limits.max_iterations,
         max_start_context_size=resolved.limits.max_start_context_size,
         max_provider_retries=resolved.limits.max_provider_retries,
@@ -142,7 +145,7 @@ async def build_direct_composition(resolved: ResolvedRunConfiguration, *, connec
     core = Core(orchestrator); await core.start(resolved.provider_url, api_key)
     runner = HarnessRunner(core, concurrency=concurrency, timeout_seconds=resolved.limits.timeout_seconds)
     return DirectComposition(
-        runner, core, orchestrator, engine, validator, connector, registry,
+        runner, core, orchestrator, engine, validator, effective_connector, registry,
         resolved.configuration_id, resolved.configuration_sha256,
         resolved.graph_profile_id, resolved.metrics_profile_id,
         resolved.toolset_id, tuple(resolved.tools), resolved.tool_budget,
