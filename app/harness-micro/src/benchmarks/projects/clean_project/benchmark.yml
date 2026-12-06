@@ -1,0 +1,6 @@
+schema_version: 1
+project_id: clean_project
+project_version: 1.0.0
+description: Small timesheet report with no intentional findings.
+expected_findings: []
+additional_findings_policy: require_evidence

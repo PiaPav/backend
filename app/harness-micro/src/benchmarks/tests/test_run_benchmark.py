@@ -142,13 +142,14 @@ def _persisted(path, args, expected_status="passed"):
     jsonschema.Draft202012Validator(schema).validate(payload)
     assert payload["status"] == expected_status
     assert payload["project_id"] == "import_cycle"
-    assert payload["configuration_id"] == "baseline"
+    assert payload["configuration_id"] == args["configuration_id"]
     trace = _telemetry(path)
     RuntimeTelemetry.model_validate(trace)
     assert {key: trace[key] for key in IDENTITY} == {key: payload[key] for key in IDENTITY}
     result = json.loads(path.with_name("run_result.json").read_bytes())
     schema = json.loads((ROOT / "schemas" / "run_result.schema.json").read_bytes())
     jsonschema.Draft202012Validator(schema, format_checker=jsonschema.FormatChecker()).validate(result)
+    assert result["configuration_id"] == args["configuration_id"]
     assert result["technical_result"] == {key: payload[key] for key in ("status", "checks", "error")}
     assert result["llm_analysis"] == payload["llm_analysis"]
     assert (result["deterministic_evaluation"] is not None) == (expected_status == "passed")
@@ -161,20 +162,32 @@ def _telemetry(path):
     return json.loads(path.with_name("runtime_telemetry.json").read_text(encoding="utf-8"))
 
 
-def _script(args, *, graph=False, fail=False):
+def _script(args, *, graph=False, fail=False, start_profiles=("aggregate.overview", "metrics.overview")):
     class Session:
         closed = False
         saw_source = False
         saw_cycle = False
 
         async def send_start(self, messages, tools):
-            for kind, profile in (("GRAPH", "aggregate.overview"), ("METRICS", "metrics.overview")):
-                marker = f"==={kind}-CONTEXT:{profile}===\n"
-                filename = "graph" if kind == "GRAPH" else "metrics"
-                manifest = json.loads(args["manifest_path"].read_text(encoding="utf-8"))
-                relative = manifest[f"{filename}_profiles"]["artifacts"][profile]["path"]
-                expected = (args["manifest_path"].parent / relative).read_text(encoding="utf-8")
-                assert marker + expected in messages[1].content, "wrong baseline start context"
+            manifest_path = args["manifest_path"]
+            manifest = json.loads(manifest_path.read_bytes())
+            resolved = resolve_run_configuration(args["config"], args["configuration_id"])
+
+            def section(key, value):
+                return f"\n==={key}===\n{value}\n==={key}===\n"
+
+            graph_artifacts = manifest["graph_profiles"]["artifacts"]
+            metrics_artifacts = manifest["metrics_profiles"]["artifacts"]
+            expected = section("TOOL-BUDGET", resolved.limits.max_tool_calls)
+            expected += section("GRAPH-PROFILES", "\n".join(sorted(graph_artifacts)))
+            expected += section("METRICS-PROFILES", "\n".join(sorted(metrics_artifacts)))
+            for kind, profile, artifacts in zip(("GRAPH", "METRICS"), start_profiles,
+                                                (graph_artifacts, metrics_artifacts), strict=True):
+                content = (manifest_path.parent / artifacts[profile]["path"]).read_text(encoding="utf-8")
+                expected += section(f"{kind}-CONTEXT:{profile}", content)
+            assert [message.content for message in messages] == [
+                resolved.prompt_path.read_bytes().decode("utf-8"), expected,
+            ]
             calls = [_call("GET-CONTENT", {"FILEPATH": SERVICE})]
             if graph:
                 calls.append(_call("GET-GRAPH", {"PROFILE-ID": "dependency.files"}))
@@ -694,22 +707,27 @@ def test_preflight_has_no_session_or_envelope(generated, case, message):
     assert not list(generated["runtime_directory"].iterdir())
 
 
-def test_local_import_cycle_export_acceptance(tmp_path):
+@pytest.mark.parametrize("configuration_id,graph_profile,metrics_profile", [
+    ("baseline", "aggregate.overview", "metrics.overview"),
+    ("context-compact", "inventory.minimal", "metrics.aggregate"),
+    ("context-architecture", "aggregate.packages", "metrics.architecture"),
+])
+def test_local_import_cycle_export_acceptance(tmp_path, configuration_id, graph_profile, metrics_profile):
     if os.environ.get("BENCHMARK_ACCEPT_LOCAL_EXPORT") != "1":
         pytest.skip("set BENCHMARK_ACCEPT_LOCAL_EXPORT=1 to test the local producer export")
     manifest = ROOT / "producer_exports" / "import_cycle" / "manifest.json"
     if not manifest.exists() and not manifest.is_symlink():
         pytest.skip("local import_cycle manifest is absent")
 
-    args = _arguments(tmp_path, CARD, manifest)
-    session = _script(args, graph=True)
+    args = _arguments(tmp_path, CARD, manifest, configuration_id)
+    session = _script(args, graph=True, start_profiles=(graph_profile, metrics_profile))
     path = asyncio.run(run_benchmark(**args))
     assert session.closed and len(args["connector"].closed) == 1
     payload = _persisted(path, args)
     assert session.saw_cycle
     assert session.saw_source
     assert payload["effective_configuration"]["context"] == {
-        "graph_profile_id": "aggregate.overview", "metrics_profile_id": "metrics.overview",
+        "graph_profile_id": graph_profile, "metrics_profile_id": metrics_profile,
     }
     derived = json.loads((args["runtime_directory"] / DERIVED_SOURCE_INDEX_NAME).read_text(encoding="utf-8"))
     assert Path(derived["project"]["root"]) == (args["staging_directory"] / "source").resolve()

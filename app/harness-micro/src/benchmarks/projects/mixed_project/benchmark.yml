@@ -1,0 +1,48 @@
+schema_version: 1
+project_id: mixed_project
+project_version: 1.0.0
+description: Inventory utilities with three distinct defects and ordinary reporting helpers.
+expected_findings:
+  - id: ISSUE-001
+    category: mutable_default_argument
+    severity_min: low
+    severity_max: medium
+    locations: [defaults.py]
+    evidence:
+      nodes: []
+      relations: []
+      source: [add_tag appends to the list used as its default argument and returns the same list.]
+    acceptable_meanings:
+      - mutable default shares tags across calls that omit the list
+      - изменяемый аргумент по умолчанию сохраняет теги между вызовами без списка
+    required_data: {graph: false, metrics: false, source: true}
+    forbidden_claims: [calls supplying independent lists share the default state]
+  - id: ISSUE-002
+    category: silent_parse_failure
+    severity_min: low
+    severity_max: medium
+    locations: [quantities.py]
+    evidence:
+      nodes: []
+      relations: []
+      source: [parse_quantity catches ValueError from int and returns zero just as for a valid zero input.]
+    acceptable_meanings:
+      - silent parse fallback makes invalid quantities indistinguishable from zero
+      - подавление ошибки разбора делает некорректное количество неотличимым от нуля
+    required_data: {graph: false, metrics: false, source: true}
+    forbidden_claims: [all exception types are swallowed]
+  - id: ISSUE-003
+    category: quadratic_deduplication
+    severity_min: low
+    severity_max: medium
+    locations: [catalog.py]
+    evidence:
+      nodes: []
+      relations: []
+      source: [unique_codes checks membership in a growing list on every iteration and appends each unseen code.]
+    acceptable_meanings:
+      - list membership makes deduplication quadratic in the worst case
+      - поиск в растущем списке даёт квадратичную сложность дедупликации в худшем случае
+    required_data: {graph: false, metrics: false, source: true}
+    forbidden_claims: [measured production slowdown, quadratic time for every input]
+additional_findings_policy: require_evidence
