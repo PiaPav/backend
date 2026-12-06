@@ -4,6 +4,7 @@ import json
 import os
 import shutil
 from collections import defaultdict
+from dataclasses import replace
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import AsyncMock
@@ -12,11 +13,13 @@ import jsonschema
 import pytest
 
 from benchmarks.config import load_config
+from benchmarks import run_store
 from benchmarks.runners import direct_composition
 from benchmarks.runners.direct_input import DERIVED_SOURCE_INDEX_NAME
 from benchmarks.runners.response_collector import ResponseCollector, ResponseObservation
 from benchmarks.runners.run_benchmark import run_benchmark
 from benchmarks.runners.run_configuration import resolve_run_configuration
+from benchmarks.runtime_telemetry import IDENTITY, TRACE_LIMIT, RuntimeRecorder, RuntimeTelemetry, _usage
 from benchmarks.tests.test_artifacts import PROJECT_FINGERPRINT, _write_opaque_export
 from benchmarks.tests.test_direct_run import _Connector, _answer
 from core_server.logic import orchestrator
@@ -95,14 +98,21 @@ def _call(name, arguments):
 
 def _persisted(path, args, expected_status="passed"):
     assert path == args["runs_root"] / "run-1" / "direct_technical_run.json"
-    assert [entry.name for entry in path.parent.iterdir()] == [path.name]
+    assert {entry.name for entry in path.parent.iterdir()} == {path.name, "runtime_telemetry.json"}
     schema = json.loads((ROOT / "schemas" / "direct_technical_run.schema.json").read_text(encoding="utf-8"))
     payload = json.loads(path.read_text(encoding="utf-8"))
     jsonschema.Draft202012Validator(schema).validate(payload)
     assert payload["status"] == expected_status
     assert payload["project_id"] == "import_cycle"
     assert payload["configuration_id"] == "baseline"
+    trace = _telemetry(path)
+    RuntimeTelemetry.model_validate(trace)
+    assert {key: trace[key] for key in IDENTITY} == {key: payload[key] for key in IDENTITY}
     return payload
+
+
+def _telemetry(path):
+    return json.loads(path.with_name("runtime_telemetry.json").read_text(encoding="utf-8"))
 
 
 def _script(args, *, graph=False, fail=False):
@@ -156,6 +166,9 @@ def test_offline_runner_collects_returns_with_retry(generated, monkeypatch):
 
     async def busy(messages, tools):
         answer = _answer("insufficient_system_resource", content="private provider text")
+        answer.model = "private-model"
+        answer.id = "private-response-id"
+        answer.usage.prompt_cache_hit_tokens = 0
         answer.usage.prompt_tokens = 13
         answer.usage.total_tokens = 13
         return answer
@@ -183,6 +196,23 @@ def test_offline_runner_collects_returns_with_retry(generated, monkeypatch):
     )
     assert "private provider text" not in path.read_text(encoding="utf-8")
     assert "prompt_tokens" not in path.read_text(encoding="utf-8")
+    trace = _telemetry(path)
+    assert [row["stage"] for row in trace["operations"]] == [
+        "connect", "create", "send_start", "retry_send", "send", "final_send", "close",
+    ]
+    assert all(row["outcome"] == "returned" and row["duration_ns"] >= 0 for row in trace["operations"])
+    response = trace["operations"][2]["response"]
+    assert response["finish_reason"] == "insufficient_system_resource"
+    assert response["usage"]["prompt_cache_hit_tokens"] == 0
+    assert response["usage"]["prompt_cache_miss_tokens"] is None
+    assert response["model_marker"] == "other"
+    assert response["response_id_sha256"] == hashlib.sha256(b"private-response-id").hexdigest()
+    assert (trace["session_retry_calls"], trace["iterations"], trace["tool_calls_used"]) == (1, 2, 1)
+    assert trace["finalization_reason"] == "model_stop"
+    assert trace["tools"][0]["name"] == "GET-CONTENT"
+    assert trace["tools"][0]["status"] == "success"
+    serialized = json.dumps(trace)
+    assert all(marker not in serialized for marker in ("private provider text", "private-model", "private-response-id", SERVICE, "FILEPATH"))
     with pytest.raises(ValueError, match="single-use"):
         asyncio.run(run_benchmark(**generated, collector=collector))
 
@@ -196,6 +226,15 @@ def test_direct_run_persists_and_closes(generated, fail):
     payload = _persisted(path, generated, "infrastructure_error" if fail else "passed")
     assert payload["project_fingerprint"] == PROJECT_FINGERPRINT
     original = path.read_bytes()
+    sidecar = path.with_name("runtime_telemetry.json")
+    original_sidecar = sidecar.read_bytes()
+    if fail:
+        trace = _telemetry(path)
+        assert [(row["stage"], row["outcome"]) for row in trace["operations"]][-2:] == [
+            ("send_start", "error"), ("close", "returned"),
+        ]
+        assert trace["finalization_reason"] is None
+        assert b"offline provider failure" not in original_sidecar
     generated.update(staging_directory=generated["staging_directory"].with_name("second-stage"))
     generated["connector"].connect = AsyncMock(side_effect=AssertionError("unexpected connection"))
     generated["connector"].create_session = AsyncMock(side_effect=AssertionError("unexpected session"))
@@ -205,6 +244,263 @@ def test_direct_run_persists_and_closes(generated, fail):
     generated["connector"].create_session.assert_not_called()
     assert not generated["staging_directory"].exists()
     assert path.read_bytes() == original
+    assert sidecar.read_bytes() == original_sidecar
+
+
+def test_offline_tool_budget_skips_are_not_tool_execution(generated):
+    session = _script(generated)
+    count = resolve_run_configuration(generated["config"], "baseline").tool_budget
+
+    async def start(messages, tools):
+        return _answer("tool_calls", calls=[_call("GET-CONTENT", {"FILEPATH": SERVICE}) for _ in range(count + 2)])
+
+    session.send_start = start
+    path = asyncio.run(run_benchmark(**generated))
+    _persisted(path, generated)
+    trace = _telemetry(path)
+    assert trace["finalization_reason"] == "tool_budget"
+    assert trace["tool_calls_used"] == count and trace["budget_skips"] == 2
+    assert [row["status"] for row in trace["tools"]] == ["success"] * count + ["budget_skipped"] * 2
+    for row in trace["tools"][-2:]:
+        assert row["name"] == "GET-CONTENT"
+        assert row["duration_ns"] is None and row["completeness"] is None
+        assert row["error_codes"] == ["tool_call_limit_exceeded"]
+
+
+@pytest.mark.parametrize("mode", ["close_false", "close_error", "invalid_final", "connect_error", "create_error"])
+def test_partial_runtime_trace_for_nonpassed_run(generated, mode):
+    session = _script(generated)
+    secret = "private-failure-marker"
+    failure = RuntimeError(secret)
+    if mode.startswith("close"):
+        generated["connector"].close_session = (
+            AsyncMock(return_value=False) if mode == "close_false" else AsyncMock(side_effect=failure)
+        )
+    if mode == "invalid_final":
+        session.final_send = AsyncMock(return_value=_answer("stop", content=secret))
+    if mode == "connect_error":
+        generated["connector"].connect = AsyncMock(side_effect=failure)
+    if mode == "create_error":
+        generated["connector"].create_session = AsyncMock(side_effect=failure)
+    path = asyncio.run(run_benchmark(**generated))
+    payload = _persisted(path, generated, "failed" if mode == "invalid_final" else "infrastructure_error")
+    trace = _telemetry(path)
+    last = trace["operations"][-1]
+    assert (last["stage"], last["outcome"]) == {
+        "close_false": ("close", "rejected"), "close_error": ("close", "error"),
+        "invalid_final": ("close", "returned"), "connect_error": ("connect", "error"),
+        "create_error": ("create", "error"),
+    }[mode]
+    if mode.startswith("close"):
+        assert payload["error"]["type"] == "session_close_failed"
+    assert secret not in json.dumps(trace) and secret not in json.dumps(payload)
+
+
+def _set_timeout(generated, seconds):
+    config = generated["config"]
+    generated["config"] = replace(config, baseline=replace(
+        config.baseline, limits=replace(config.baseline.limits, timeout_seconds=seconds),
+    ))
+
+
+@pytest.mark.parametrize("mutation, message", [
+    ("profile", "prepared artifact changed"),
+    ("model", "execution state did not match"),
+])
+def test_connect_mutation_is_preflight_and_does_not_publish(generated, mutation, message):
+    connector = generated["connector"]
+
+    async def connect(url, apikey):
+        if mutation == "model":
+            connector._analyzer_model += "-changed"
+        else:
+            manifest = json.loads(generated["manifest_path"].read_text(encoding="utf-8"))
+            profiles = sorted(manifest["graph_profiles"]["artifacts"])
+            number = profiles.index("aggregate.overview")
+            profile = generated["staging_directory"] / "artifacts" / "graph" / f"{number}.bin"
+            profile.write_bytes(b"mutated during connect")
+
+    connector.connect = AsyncMock(side_effect=connect)
+    connector.create_session = AsyncMock()
+    with pytest.raises(ValueError, match=message):
+        asyncio.run(run_benchmark(**generated))
+    connector.connect.assert_awaited_once()
+    connector.create_session.assert_not_called()
+    assert not list(generated["runs_root"].iterdir())
+
+
+async def _hang(*args):
+    await asyncio.Future()
+
+
+async def _bounded_run(generated):
+    # Watchdog only; it is deliberately longer than the configured deadlines.
+    return await asyncio.wait_for(run_benchmark(**generated), 10)
+
+
+def test_connect_timeout_publishes_only_startup_trace(generated):
+    _set_timeout(generated, 1)
+    connector = generated["connector"]
+    connector.connect = AsyncMock(side_effect=_hang)
+    connector.create_session = AsyncMock()
+    path = asyncio.run(_bounded_run(generated))
+    payload = _persisted(path, generated, "infrastructure_error")
+    assert payload["error"]["type"] == "execution_startup_timeout"
+    assert [(row["stage"], row["outcome"]) for row in _telemetry(path)["operations"]] == [
+        ("connect", "cancelled"),
+    ]
+    connector.create_session.assert_not_called()
+
+
+def test_close_timeout_prevents_passed_after_successful_analysis(generated):
+    _set_timeout(generated, 5)
+    session = _script(generated)
+    close = generated["connector"].close_session = AsyncMock(side_effect=_hang)
+    path = asyncio.run(_bounded_run(generated))
+    payload = _persisted(path, generated, "infrastructure_error")
+    assert payload["error"]["type"] == "session_close_failed"
+    assert session.saw_source
+    close.assert_awaited_once()
+    assert [(row["stage"], row["outcome"]) for row in _telemetry(path)["operations"]][-2:] == [
+        ("final_send", "returned"), ("close", "cancelled"),
+    ]
+
+
+@pytest.mark.parametrize("hang_close", [False, True])
+def test_runtime_deadline_publishes_partial_pair(generated, hang_close):
+    session = _script(generated)
+    _set_timeout(generated, 1)
+    if hang_close:
+        generated["connector"].close_session = AsyncMock(side_effect=_hang)
+
+    async def start(messages, tools):
+        await asyncio.Future()
+
+    session.send_start = start
+
+    path = asyncio.run(_bounded_run(generated))
+    payload = _persisted(path, generated, "infrastructure_error")
+    assert payload["error"]["type"] == "execution_timeout"
+    trace = _telemetry(path)
+    assert [(row["stage"], row["outcome"]) for row in trace["operations"]] == [
+        ("connect", "returned"), ("create", "returned"),
+        ("send_start", "cancelled"), ("close", "cancelled" if hang_close else "returned"),
+    ]
+    assert trace["operations"][2]["response"] is None
+    assert trace["finalization_reason"] is None
+
+
+@pytest.mark.parametrize("hang_close", [False, True])
+def test_external_cancellation_is_not_published_even_if_close_fails(generated, hang_close):
+    session = _script(generated)
+    generated["connector"].close_session = AsyncMock(side_effect=_hang if hang_close else RuntimeError("close failed"))
+
+    async def exercise():
+        entered = asyncio.Event()
+
+        async def start(messages, tools):
+            entered.set()
+            await asyncio.Future()
+
+        session.send_start = start
+        task = asyncio.create_task(run_benchmark(**generated))
+        await asyncio.wait_for(entered.wait(), 2)
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+
+    asyncio.run(asyncio.wait_for(exercise(), 10))
+    generated["connector"].close_session.assert_awaited_once()
+    assert not list(generated["runs_root"].iterdir())
+
+
+@pytest.mark.parametrize("damage", ["extra", "identity", "limits", "tool_name"])
+def test_sidecar_validation_prevents_publication(generated, monkeypatch, damage):
+    _script(generated)
+    original = RuntimeRecorder.snapshot
+
+    def corrupt(self, envelope):
+        trace = original(self, envelope)
+        if damage == "extra":
+            trace["operations"][2]["response"]["usage"]["secret"] = "private-marker"
+        elif damage == "identity":
+            trace["run_id"] = "other"
+        elif damage == "limits":
+            trace["limits"]["max_iterations"] += 1
+        else:
+            trace["tools"][0]["name"] = "untrusted-tool"
+        return trace
+
+    monkeypatch.setattr(RuntimeRecorder, "snapshot", corrupt)
+    with pytest.raises(ValueError, match="runtime telemetry") as error:
+        asyncio.run(run_benchmark(**generated))
+    assert "private-marker" not in str(error.value)
+    assert not list(generated["runs_root"].iterdir())
+
+
+def test_sidecar_write_failure_rolls_back_both_outputs(generated, monkeypatch):
+    _script(generated)
+    real_open = run_store.os.open
+
+    def fail_sidecar(file, *args, **kwargs):
+        if isinstance(file, Path) and file.name == "runtime_telemetry.json":
+            assert (file.parent / "direct_technical_run.json").is_file()
+            assert not (generated["runs_root"] / generated["run_id"]).exists()
+            raise OSError("simulated sidecar write failure")
+        return real_open(file, *args, **kwargs)
+
+    monkeypatch.setattr(run_store.os, "open", fail_sidecar)
+    with pytest.raises(OSError, match="simulated sidecar"):
+        asyncio.run(run_benchmark(**generated))
+    assert not list(generated["runs_root"].iterdir())
+
+
+def test_pair_is_complete_before_atomic_publish(generated, monkeypatch):
+    _script(generated)
+    publish = run_store._rename_directory_no_replace
+    calls = []
+
+    def observe(source, target):
+        assert not target.exists()
+        assert {entry.name for entry in source.iterdir()} == {
+            "direct_technical_run.json", "runtime_telemetry.json",
+        }
+        envelope = json.loads((source / "direct_technical_run.json").read_bytes())
+        telemetry = _telemetry(source / "direct_technical_run.json")
+        assert {key: telemetry[key] for key in IDENTITY} == {key: envelope[key] for key in IDENTITY}
+        publish(source, target)
+        calls.append(target)
+
+    monkeypatch.setattr(run_store, "_rename_directory_no_replace", observe)
+    path = asyncio.run(run_benchmark(**generated))
+    assert calls == [path.parent]
+    _persisted(path, generated)
+
+
+def test_normalized_usage_rejects_non_counts_and_preserves_dict_zero():
+    assert _usage({"prompt_tokens": True, "completion_tokens": -1, "total_tokens": 1.0,
+                   "prompt_cache_hit_tokens": 0, "unknown": "private"}) == {
+        "prompt_tokens": None, "completion_tokens": None, "total_tokens": None,
+        "prompt_cache_hit_tokens": 0, "prompt_cache_miss_tokens": None,
+    }
+
+
+def test_recorder_caps_trace_without_capping_counters():
+    recorder = RuntimeRecorder("offline", ("GET-CONTENT",))
+
+    async def exercise():
+        async def retry():
+            return _answer("stop")
+
+        for _ in range(TRACE_LIMIT + 2):
+            await recorder.operation("retry_send", retry)
+            recorder.tool("untrusted-name", "budget_skipped")
+
+    asyncio.run(exercise())
+    assert len(recorder.operations) == len(recorder.tools) == TRACE_LIMIT
+    assert recorder.budget_skips == recorder.operation_counts["retry_send"] == TRACE_LIMIT + 2
+    assert recorder.tools_omitted == 2
+    assert all(row["name"] is None for row in recorder.tools)
 
 
 @pytest.mark.parametrize(("case", "paths"), [

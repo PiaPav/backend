@@ -8,11 +8,11 @@ import math
 import time
 from dataclasses import dataclass
 from types import MappingProxyType
-from typing import Callable, Mapping
+from typing import Awaitable, Callable, Mapping
 
 from pydantic import ValidationError
 
-from benchmarks.runners.direct_composition import DirectComposition, InvalidFinalAnalysis
+from benchmarks.runners.direct_composition import DirectComposition, InvalidFinalAnalysis, SessionCloseFailed
 from benchmarks.runners.direct_input import PreparedDirectInput
 from benchmarks.runners.technical_run import TechnicalCheck, TechnicalError
 from response_models.models import LLMAnalysis
@@ -205,9 +205,11 @@ def _envelope(spec: DirectRunSpec, composition: DirectComposition, status: str,
 
 
 async def execute_direct_run(spec: DirectRunSpec, prepared: PreparedDirectInput, composition: DirectComposition,
-                             *, monotonic: Callable[[], float] = time.perf_counter) -> DirectTechnicalEnvelope:
+                             *, monotonic: Callable[[], float] = time.perf_counter,
+                             _startup: Callable[[], Awaitable[None]] | None = None) -> DirectTechnicalEnvelope:
     try: started = float(monotonic())
     except Exception: started = 0.0
+    preflight = _startup is not None
     try:
         if not isinstance(spec, DirectRunSpec) or not isinstance(prepared, PreparedDirectInput) or not isinstance(composition, DirectComposition):
             raise TypeError("invalid direct execution boundary")
@@ -216,14 +218,37 @@ async def execute_direct_run(spec: DirectRunSpec, prepared: PreparedDirectInput,
                 or spec.configuration_sha256 != prepared.configuration_sha256
                 or spec.configuration_sha256 != composition.configuration_sha256
                 or spec.project_fingerprint != prepared.project_fingerprint):
+            if preflight:
+                raise ValueError("Direct execution identity did not match prepared inputs")
             return _envelope(spec, composition, "infrastructure_error",
                 (TechnicalCheck("execution_identity_bound", False),), _elapsed(monotonic, started),
                 TechnicalError("execution_identity_mismatch", "Direct execution identity did not match prepared inputs."))
         if not _runtime_matches(composition):
+            if preflight:
+                raise ValueError("Direct execution state did not match its configuration")
             return _envelope(spec, composition, "infrastructure_error",
                 (TechnicalCheck("execution_runtime_bound", False),), _elapsed(monotonic, started),
                 TechnicalError("execution_runtime_mismatch", "Direct execution state did not match its configuration."))
         prepared.revalidate()
+        preflight = False
+        if _startup is not None:
+            try:
+                await _startup()
+            except TimeoutError:
+                return _envelope(spec, composition, "infrastructure_error",
+                    (TechnicalCheck("execution_started", False),), _elapsed(monotonic, started),
+                    TechnicalError("execution_startup_timeout", "Direct execution startup exceeded its time limit."))
+            except Exception:
+                return _envelope(spec, composition, "infrastructure_error",
+                    (TechnicalCheck("execution_started", False),), _elapsed(monotonic, started),
+                    TechnicalError("execution_startup_error", "Direct execution could not start."))
+            # Startup awaits connector code that can change the runtime or staged
+            # input. A mismatch here is still preflight, not a publishable result.
+            preflight = True
+            if not _runtime_matches(composition):
+                raise ValueError("Direct execution state did not match its configuration")
+            prepared.revalidate()
+            preflight = False
         result = await composition.runner.execute(prepared.harness_request(spec.tenant_id, spec.event_id))
         try:
             analysis = LLMAnalysis.model_validate_json(result.content).model_dump(mode="json")
@@ -233,15 +258,24 @@ async def execute_direct_run(spec: DirectRunSpec, prepared: PreparedDirectInput,
         digest = hashlib.sha256(result.content.encode("utf-8")).hexdigest()
         return _envelope(spec, composition, "passed", (TechnicalCheck("llm_analysis_valid", True),),
                           _elapsed(monotonic, started), analysis=analysis, digest=digest)
+    except SessionCloseFailed:
+        if preflight:
+            raise
+        return _envelope(spec, composition, "infrastructure_error", (TechnicalCheck("session_closed", False),),
+                         _elapsed(monotonic, started), TechnicalError("session_close_failed", "Session closure was not confirmed."))
     except InvalidFinalAnalysis:
+        if preflight:
+            raise
         return _envelope(spec, composition, "failed", (TechnicalCheck("llm_analysis_valid", False),),
                          _elapsed(monotonic, started),
                          TechnicalError("invalid_llm_analysis", "Final analysis did not satisfy the contract."))
     except (asyncio.TimeoutError, TimeoutError):
+        if preflight:
+            raise
         return _envelope(spec, composition, "infrastructure_error", (TechnicalCheck("execution_completed", False),),
                          _elapsed(monotonic, started), TechnicalError("execution_timeout", "Direct execution exceeded its time limit."))
     except Exception:
-        if not isinstance(composition, DirectComposition):
+        if preflight or not isinstance(composition, DirectComposition):
             raise
         return _envelope(spec, composition, "infrastructure_error", (TechnicalCheck("execution_completed", False),),
                          _elapsed(monotonic, started), TechnicalError("execution_boundary_error", "Direct execution failed at a safe boundary."))

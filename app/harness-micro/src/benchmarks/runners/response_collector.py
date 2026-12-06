@@ -69,51 +69,62 @@ class ResponseCollector:
 
 
 class _ObservedSession(AbstractLLMSession):
-    def __init__(self, session: AbstractLLMSession, collector: ResponseCollector):
+    def __init__(self, session: AbstractLLMSession, collector: ResponseCollector | None, runtime=None):
         self._session = session
         self._collector = collector
+        self._runtime = runtime
+
+    async def _invoke(self, stage, **kwargs):
+        def call():
+            return getattr(self._session, stage)(**kwargs)
+
+        answer = await call() if self._runtime is None else await self._runtime.operation(stage, call)
+        if self._collector is not None:
+            self._collector._record(stage, answer)
+        return answer
 
     async def send_start(self, messages: list[Prompt], tools: list[ToolData]) -> ModelResponse:
-        answer = await self._session.send_start(messages=messages, tools=tools)
-        self._collector._record("send_start", answer)
-        return answer
+        return await self._invoke("send_start", messages=messages, tools=tools)
 
     async def send(self, messages: list[Prompt | ToolResponse]) -> ModelResponse:
-        answer = await self._session.send(messages=messages)
-        self._collector._record("send", answer)
-        return answer
+        return await self._invoke("send", messages=messages)
 
     async def retry_send(self) -> ModelResponse:
-        answer = await self._session.retry_send()
-        self._collector._record("retry_send", answer)
-        return answer
+        return await self._invoke("retry_send")
 
     async def final_send(self, messages: list[Prompt | ToolResponse]) -> ModelResponse:
-        answer = await self._session.final_send(messages=messages)
-        self._collector._record("final_send", answer)
-        return answer
+        return await self._invoke("final_send", messages=messages)
 
     def close(self) -> bool:
         return self._session.close()
 
 
 class ObservedConnector(LLMConnectorInterface):
-    def __init__(self, connector: LLMConnectorInterface, collector: ResponseCollector):
+    def __init__(self, connector: LLMConnectorInterface, collector: ResponseCollector | None, *, runtime=None):
         if not isinstance(connector, LLMConnectorInterface):
             raise TypeError("connector must implement LLMConnectorInterface")
         self._connector = connector
         self._collector = collector
+        self._runtime = runtime
 
     @property
     def analyzer_model(self) -> str:
         return self._connector.analyzer_model
 
     async def connect(self, url, apikey):
-        return await self._connector.connect(url, apikey)
+        return await self._invoke("connect", "connect", url, apikey)
 
     async def create_session(self, unique_id: int) -> AbstractLLMSession:
-        session = await self._connector.create_session(unique_id)
-        return session if session is None else _ObservedSession(session, self._collector)
+        session = await self._invoke("create", "create_session", unique_id)
+        if session is None or (self._collector is None and self._runtime is None):
+            return session
+        return _ObservedSession(session, self._collector, self._runtime)
 
     async def close_session(self, session_id: int) -> bool:
-        return await self._connector.close_session(session_id)
+        return await self._invoke("close", "close_session", session_id)
+
+    async def _invoke(self, stage, name, *args):
+        method = getattr(self._connector, name)
+        if self._runtime is None:
+            return await method(*args)
+        return await self._runtime.operation(stage, method, *args)

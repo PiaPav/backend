@@ -10,9 +10,11 @@ import uuid
 from pathlib import Path, PurePosixPath, PureWindowsPath
 
 import jsonschema
+from pydantic import ValidationError
 
 from benchmarks.runners.technical_run import TechnicalRunEnvelope
 from benchmarks.runners.direct_run import DirectTechnicalEnvelope
+from benchmarks.runtime_telemetry import IDENTITY, RuntimeTelemetry
 
 
 _WINDOWS_FORBIDDEN = frozenset('<>:"/\\|?*')
@@ -160,7 +162,22 @@ def _direct_run_target(run_id: str, runs_root: Path) -> Path:
     return target
 
 
-def save_direct_technical_run(envelope: DirectTechnicalEnvelope, runs_root: Path) -> Path:
+def _encode_telemetry(telemetry: dict, envelope: dict) -> bytes:
+    try:
+        checked = RuntimeTelemetry.model_validate(telemetry).model_dump(mode="json")
+    except ValidationError:
+        raise ValueError("invalid runtime telemetry schema") from None
+    effective = envelope["effective_configuration"]
+    if (any(checked[key] != envelope[key] for key in IDENTITY)
+            or checked["limits"] != dict(tool_budget=effective["tool_budget"], **effective["limits"])):
+        raise ValueError("runtime telemetry identity or limits did not match envelope")
+    if any(row["name"] is not None and row["name"] not in effective["toolset"]["tools"] for row in checked["tools"]):
+        raise ValueError("runtime telemetry tool did not match effective toolset")
+    return (json.dumps(checked, ensure_ascii=False, sort_keys=True, separators=(",", ":"), allow_nan=False) + "\n").encode()
+
+
+def save_direct_technical_run(envelope: DirectTechnicalEnvelope, runs_root: Path, *,
+                              telemetry: dict | None = None) -> Path:
     """Validate and write a direct envelope without changing the legacy store API."""
     if not isinstance(envelope, DirectTechnicalEnvelope):
         raise TypeError("envelope must be a DirectTechnicalEnvelope")
@@ -173,26 +190,41 @@ def save_direct_technical_run(envelope: DirectTechnicalEnvelope, runs_root: Path
         encoded = (json.dumps(payload, ensure_ascii=False, sort_keys=True, separators=(",", ":"), allow_nan=False) + "\n").encode()
     except (OSError, UnicodeError, json.JSONDecodeError, jsonschema.ValidationError) as error:
         raise ValueError("invalid direct technical run envelope") from error
+    files = {"direct_technical_run.json": encoded}
+    if telemetry is not None:
+        files["runtime_telemetry.json"] = _encode_telemetry(telemetry, payload)
     temporary = root / f".direct-run.{uuid.uuid4().hex}.tmp"
-    output = temporary / "direct_technical_run.json"; created = False
+    created = False
+    opened = []
     try:
         temporary.mkdir(); created = True
         if not _contained_ordinary(temporary, root, directory=True): raise ValueError("direct run directory escaped runs_root")
-        descriptor = os.open(output, os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0), 0o600)
-        try:
-            with os.fdopen(descriptor, "wb") as stream: descriptor = -1; stream.write(encoded)
-        finally:
-            if descriptor >= 0: os.close(descriptor)
-        if (not _contained_ordinary(temporary, root, directory=True)
-                or not _contained_ordinary(output, temporary.resolve(strict=True), directory=False)):
-            raise ValueError("direct run output escaped runs_root")
-        if output.read_bytes() != encoded:
-            raise ValueError("direct run output verification failed")
+        flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_BINARY", 0)
+        for name, content in files.items():
+            output = temporary / name
+            descriptor = os.open(output, flags, 0o600)
+            opened.append(output)
+            try:
+                with os.fdopen(descriptor, "wb") as stream:
+                    descriptor = -1
+                    stream.write(content)
+            finally:
+                if descriptor >= 0: os.close(descriptor)
+        for output in opened:
+            if (not _contained_ordinary(temporary, root, directory=True)
+                    or not _contained_ordinary(output, temporary.resolve(strict=True), directory=False)):
+                raise ValueError("direct run output escaped runs_root")
+            if output.read_bytes() != files[output.name]:
+                raise ValueError("direct run output verification failed")
         _rename_directory_no_replace(temporary, target)
         created = False
-        return target / output.name
+        return target / "direct_technical_run.json"
     except Exception:
-        if created: _safe_cleanup(temporary, output, root)
+        if created:
+            for output in opened:
+                _safe_cleanup(temporary, output, root)
+            if not opened:
+                _safe_cleanup(temporary, temporary / "direct_technical_run.json", root)
         raise
 
 

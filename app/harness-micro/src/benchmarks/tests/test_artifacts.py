@@ -297,10 +297,10 @@ def test_failure_after_atomic_publication_does_not_remove_destination(tmp_path: 
             raise RuntimeError("failure after publication")
         return original_relative_to(path, *other, **kwargs)
 
-    monkeypatch.setattr(Path, "relative_to", fail_after_publication)
-
-    with pytest.raises(RuntimeError, match="failure after publication"):
-        stage_artifact_bundle(bundle, destination)
+    with monkeypatch.context() as publication_patch:
+        publication_patch.setattr(Path, "relative_to", fail_after_publication)
+        with pytest.raises(RuntimeError, match="failure after publication"):
+            stage_artifact_bundle(bundle, destination)
 
     assert destination.is_dir()
     assert (destination / "source" / "module.py").read_bytes() == b"opaque source"

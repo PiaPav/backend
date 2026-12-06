@@ -6,11 +6,12 @@ from benchmarks.artifacts import _inside, _tree_files, load_artifact_bundle, sta
 from benchmarks.config import BenchmarkConfig
 from benchmarks.project import load_project
 from benchmarks.run_store import _direct_run_target, save_direct_technical_run
-from benchmarks.runners.direct_composition import build_direct_composition
+from benchmarks.runners.direct_composition import _compose_direct
 from benchmarks.runners.direct_input import DERIVED_SOURCE_INDEX_NAME, prepare_direct_input
 from benchmarks.runners.direct_run import DirectRunSpec, execute_direct_run
 from benchmarks.runners.response_collector import ResponseCollector
 from benchmarks.runners.run_configuration import resolve_run_configuration
+from benchmarks.runtime_telemetry import RuntimeRecorder
 from llm_connector.interfaces.connector import LLMConnectorInterface
 
 
@@ -87,13 +88,11 @@ async def run_benchmark(
                          resolved.configuration_sha256, staged.project_fingerprint, repeat)
     # Also validates the exact selected/required context profiles and source index.
     prepared = prepare_direct_input(staged, resolved, runtime_directory)
-    if collector is None:
-        composition = await build_direct_composition(resolved, connector=connector, api_key=api_key)
-    else:
-        composition = await build_direct_composition(resolved, connector=connector, api_key=api_key,
-                                                     collector=collector)
-    envelope = await execute_direct_run(spec, prepared, composition)
-    return save_direct_technical_run(envelope, runs_root)
+    runtime_trace = RuntimeRecorder(resolved.analyzer_model, resolved.tools)
+    composition = _compose_direct(resolved, connector=connector, collector=collector, runtime=runtime_trace)
+    envelope = await execute_direct_run(spec, prepared, composition,
+                                       _startup=lambda: composition.core.start(resolved.provider_url, api_key))
+    return save_direct_technical_run(envelope, runs_root, telemetry=runtime_trace.snapshot(envelope))
 
 
 __all__ = ["run_benchmark"]

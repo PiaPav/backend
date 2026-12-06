@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
+import asyncio
 import hashlib
+import time
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Protocol, runtime_checkable
@@ -11,6 +13,7 @@ from pydantic import ValidationError
 
 from benchmarks.runners.response_collector import ObservedConnector, ResponseCollector
 from benchmarks.runners.run_configuration import ResolvedRunConfiguration, validate_effective_configuration
+from benchmarks.runtime_telemetry import RuntimeRecorder, _elapsed
 from core_server.logic.core import Core
 from core_server.logic.orchestrator import Orchestrator, log
 from core_server.models.task_models import HarnessInputData, TaskInfo, TaskStatus
@@ -18,14 +21,65 @@ from core_server.interfaces.errors import InvalidHarnessInput
 from harness_service.harness_runner import HarnessRunner
 from llm_connector.interfaces.connector import LLMConnectorInterface
 from llm_connector.logic.validator import Validator
-from response_models.models import Prompt, Role
+from response_models.models import FinishReasonType, Prompt, Role
 from tools_engine.logic.engine import ToolsEngine
 from tools_engine.models.analysis_context import AnalysisContext
 from tools_engine.registry import TOOL_REGISTRY, ToolDefinition
 
+_CLOSE_GRACE_SECONDS = 0.25
+
 
 class InvalidFinalAnalysis(Exception):
     """Safe benchmark marker for a provider response that violates LLMAnalysis."""
+
+
+class SessionCloseFailed(Exception):
+    """Benchmark could not confirm closure through the connector contract."""
+
+
+class _BenchmarkConnector(ObservedConnector):
+    def __init__(self, connector, collector, runtime, *, timeout_seconds):
+        super().__init__(connector, collector, runtime=runtime)
+        self._connect_timeout_seconds = timeout_seconds
+        self.failed_closes = set()
+
+    async def connect(self, url, apikey):
+        # Both limits require cooperative cancellation. The recorder sees
+        # "cancelled" before the enclosing timeout converts it to TimeoutError.
+        async with asyncio.timeout(self._connect_timeout_seconds):
+            connected = await super().connect(url, apikey)
+        if connected is False:
+            raise RuntimeError("Benchmark connector rejected startup")
+
+    async def close_session(self, session_id):
+        # Do not let cleanup hide an earlier failure or external cancellation.
+        try:
+            async with asyncio.timeout(_CLOSE_GRACE_SECONDS):
+                closed = await super().close_session(session_id)
+        except Exception:
+            closed = False
+        if closed is not True:
+            self.failed_closes.add(session_id)
+        return closed
+
+
+class _BenchmarkToolsEngine(ToolsEngine):
+    def __init__(self, registry, runtime):
+        super().__init__(registry)
+        self.runtime = runtime
+
+    async def entry_tool(self, analysis_context, name, arguments):
+        started = time.monotonic_ns()
+        status, result = "raised", None
+        try:
+            result = await super().entry_tool(analysis_context=analysis_context, name=name, arguments=arguments)
+            status = result.status if result.status in {"success", "error"} else "unknown"
+            return result
+        except asyncio.CancelledError:
+            status = "cancelled"
+            raise
+        finally:
+            self.runtime.tool(name, status, _elapsed(started), result)
 
 
 @runtime_checkable
@@ -63,11 +117,59 @@ class BenchmarkPromptValidator(Validator):
 
 
 class BenchmarkOrchestrator(Orchestrator):
-    def __init__(self, *args, graph_profile_id: str, metrics_profile_id: str, **kwargs):
+    def __init__(self, *args, graph_profile_id: str, metrics_profile_id: str,
+                 runtime: RuntimeRecorder | None = None, **kwargs):
         super().__init__(*args, **kwargs); self.graph_profile_id = graph_profile_id; self.metrics_profile_id = metrics_profile_id
         self.sessions_started = 0; self.tasks_completed = 0
+        self.runtime = runtime
+        self._analysis_signal = None
+        self._active_calls = None
+
+    async def _retry_provider(self, session, answer, unique_id, phase):
+        answer = await super()._retry_provider(session, answer, unique_id, phase)
+        if self.runtime is not None and phase == "analysis":
+            choice = answer.choices[0]
+            self._analysis_signal = (choice.finish_reason, bool(choice.message.tool_calls))
+        return answer
+
+    async def _execute_calls(self, unique_id, calls, analysis_context):
+        if self.runtime is None:
+            return await super()._execute_calls(unique_id, calls, analysis_context)
+        self._active_calls = (calls, self.tasks[unique_id].count_tool_calls, self.runtime.budget_skips)
+        try:
+            return await super()._execute_calls(unique_id, calls, analysis_context)
+        finally:
+            self._active_calls = None
+
+    def _limit_result(self, task):
+        result = super()._limit_result(task)
+        if self.runtime is not None and self._active_calls is not None:
+            calls, initial_used, initial_skips = self._active_calls
+            offset = task.count_tool_calls - initial_used + self.runtime.budget_skips - initial_skips
+            self.runtime.tool(calls[offset].function.name, "budget_skipped")
+        return result
 
     async def _finalize(self, session, unique_id: int, prior_messages: list | None = None) -> str:
+        if self.runtime is not None:
+            task = self.tasks[unique_id]
+            iteration_limit = task.current_iteration >= self.max_iterations
+            budget_limit = task.count_tool_calls >= self.max_tool_calls
+            reason = "unclassified"
+            if self._analysis_signal == (FinishReasonType.tool_calls, True) and prior_messages is not None:
+                if budget_limit and iteration_limit:
+                    reason = "tool_budget_and_iteration_limit"
+                elif budget_limit:
+                    reason = "tool_budget"
+                elif iteration_limit:
+                    reason = "iteration_limit"
+            elif self._analysis_signal == (FinishReasonType.tool_calls, False) and prior_messages is None:
+                reason = "empty_tool_calls"
+            elif self._analysis_signal is not None and self._analysis_signal[0] == FinishReasonType.stop and prior_messages is None:
+                if task.count_tool_calls:
+                    reason = "model_stop"
+                elif iteration_limit:
+                    reason = "stop_at_iteration_limit"
+            self.runtime.finalization_reason = reason
         try:
             return await super()._finalize(session, unique_id, prior_messages)
         except ValidationError as error:
@@ -87,9 +189,16 @@ class BenchmarkOrchestrator(Orchestrator):
             metrics = self._load_file(context.metrics_profiles[self.metrics_profile_id])
             task.status = TaskStatus.in_processing; self.sessions_started += 1
             result = await self.run_loop(data.unique_id, graph, metrics, context)
+            if isinstance(self.llm_connector, _BenchmarkConnector) and data.unique_id in self.llm_connector.failed_closes:
+                raise SessionCloseFailed("Benchmark session closure was not confirmed")
             self.tasks_completed += 1
             return result
         finally:
+            if isinstance(self.llm_connector, _BenchmarkConnector):
+                self.llm_connector.failed_closes.discard(data.unique_id)
+            if self.runtime is not None:
+                self.runtime.iterations = task.current_iteration
+                self.runtime.tool_calls_used = task.count_tool_calls
             task.status = TaskStatus.done
             await log.flush_async()
 
@@ -120,6 +229,14 @@ class DirectComposition:
 async def build_direct_composition(resolved: ResolvedRunConfiguration, *, connector: LLMConnectorInterface,
                                     api_key: str, concurrency: int = 1,
                                     collector: ResponseCollector | None = None) -> DirectComposition:
+    composition = _compose_direct(resolved, connector=connector, concurrency=concurrency, collector=collector)
+    await composition.core.start(resolved.provider_url, api_key)
+    return composition
+
+
+def _compose_direct(resolved: ResolvedRunConfiguration, *, connector: LLMConnectorInterface,
+                    concurrency: int = 1, collector: ResponseCollector | None = None,
+                    runtime: RuntimeRecorder | None = None) -> DirectComposition:
     validate_effective_configuration(resolved)
     if not isinstance(connector, LLMConnectorInterface):
         raise TypeError("connector must implement LLMConnectorInterface")
@@ -135,14 +252,16 @@ async def build_direct_composition(resolved: ResolvedRunConfiguration, *, connec
     registry = tuple(definitions[name] for name in resolved.tools)
     validator = BenchmarkPromptValidator(resolved.prompt_path, resolved.prompt_sha256, registry,
                                           resolved.graph_profile_id, resolved.metrics_profile_id)
-    engine = ToolsEngine(registry)
-    effective_connector = ObservedConnector(connector, collector) if collector is not None else connector
+    engine = ToolsEngine(registry) if runtime is None else _BenchmarkToolsEngine(registry, runtime)
+    effective_connector = _BenchmarkConnector(
+        connector, collector, runtime, timeout_seconds=resolved.limits.timeout_seconds,
+    )
     orchestrator = BenchmarkOrchestrator(effective_connector, engine, validator,
         max_tool_calls=resolved.tool_budget, max_iterations=resolved.limits.max_iterations,
         max_start_context_size=resolved.limits.max_start_context_size,
         max_provider_retries=resolved.limits.max_provider_retries,
-        graph_profile_id=resolved.graph_profile_id, metrics_profile_id=resolved.metrics_profile_id)
-    core = Core(orchestrator); await core.start(resolved.provider_url, api_key)
+        graph_profile_id=resolved.graph_profile_id, metrics_profile_id=resolved.metrics_profile_id, runtime=runtime)
+    core = Core(orchestrator)
     runner = HarnessRunner(core, concurrency=concurrency, timeout_seconds=resolved.limits.timeout_seconds)
     return DirectComposition(
         runner, core, orchestrator, engine, validator, effective_connector, registry,

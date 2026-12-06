@@ -419,7 +419,7 @@ def test_execution_rejects_runtime_composition_drift_before_run(tmp_path: Path) 
     lambda composition, resolved: setattr(composition.orchestrator, "tools_engine", object()),
     lambda composition, resolved: setattr(
         composition.orchestrator, "llm_connector", _Connector(resolved.analyzer_model)),
-    lambda composition, resolved: setattr(composition.connector, "_analyzer_model", "different-model"),
+    lambda composition, resolved: setattr(composition.connector._connector, "_analyzer_model", "different-model"),
 ])
 def test_execution_rejects_execution_chain_or_model_drift_before_run(
         tmp_path: Path, drift) -> None:
@@ -461,3 +461,4 @@ def test_direct_store_publishes_final_directory_only_after_write(
     assert observed == [True]
     assert output.parent == tmp_path / envelope.run_id
     assert output.is_file()
+    assert {entry.name for entry in output.parent.iterdir()} == {"direct_technical_run.json"}
