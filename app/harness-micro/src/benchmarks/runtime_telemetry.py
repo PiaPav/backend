@@ -8,6 +8,7 @@ from typing import Annotated, Literal
 
 from pydantic import BaseModel, ConfigDict, Field, model_validator
 
+from benchmarks.stage3_gate import Stage3Gate
 from response_models.models import ToolName
 
 TRACE_LIMIT = 256
@@ -115,7 +116,15 @@ class RuntimeTelemetry(_Closed):
     tools_omitted: Nonnegative
     budget_skips: Nonnegative
     finalization_reason: Literal["model_stop", "stop_at_iteration_limit", "empty_tool_calls", "tool_budget",
-                                 "iteration_limit", "tool_budget_and_iteration_limit", "unclassified"] | None
+                                  "iteration_limit", "tool_budget_and_iteration_limit", "unclassified"] | None
+
+    @property
+    def operations_complete(self) -> bool:
+        return self.operations_omitted == 0
+
+    @property
+    def tools_complete(self) -> bool:
+        return self.tools_omitted == 0
 
     @model_validator(mode="after")
     def consistent(self):
@@ -128,7 +137,8 @@ class RuntimeTelemetry(_Closed):
             observed = sum(map(predicate, entries))
             if not observed <= count <= observed + omitted or (omitted and len(entries) != TRACE_LIMIT):
                 raise ValueError("invalid telemetry counts")
-        if self.tool_calls_used > self.limits.tool_budget or self.iterations > self.limits.max_iterations:
+        if self.status == "passed" and (self.tool_calls_used > self.limits.tool_budget
+                                        or self.iterations > self.limits.max_iterations):
             raise ValueError("telemetry counters exceeded limits")
         if self.status == "passed":
             closes = [row for row in self.operations if row.stage == "close"]
@@ -171,8 +181,11 @@ def _elapsed(start):
 
 
 class RuntimeRecorder:
-    def __init__(self, model: str, tools: tuple[str, ...]):
+    """One direct run; strict also enables stage-three contract checks."""
+
+    def __init__(self, model: str, tools: tuple[str, ...], *, stage3: bool = False, strict: bool = False):
         self.model = model
+        self.gate = Stage3Gate(strict=strict) if stage3 or strict else None
         self.allowed_tools = frozenset(tools) & _TOOL_NAMES
         self.operations = []
         self.tools = []
@@ -181,10 +194,12 @@ class RuntimeRecorder:
         self.iterations = self.tool_calls_used = 0
         self.finalization_reason = None
 
-    async def operation(self, stage, method, *args, **kwargs):
+    async def operation(self, stage, method, *args, _session_id=None, **kwargs):
         start = time.monotonic_ns()
         outcome, response = "error", None
         try:
+            if self.gate is not None:
+                self.gate.request(stage, args, kwargs, _session_id)
             value = await method(*args, **kwargs)
             duration = _elapsed(start)
             rejected = ((stage == "close" and value is not True) or (stage == "create" and value is None)
@@ -192,6 +207,10 @@ class RuntimeRecorder:
             outcome = "rejected" if rejected else "returned"
             if stage in {"send_start", "send", "retry_send", "final_send"} and len(self.operations) < TRACE_LIMIT:
                 response = _response(value, self.model)
+            if self.gate is not None:
+                from benchmarks.runners.response_collector import _finish_reason
+
+                self.gate.accepted(stage, outcome, _finish_reason(value))
             return value
         except asyncio.CancelledError:
             outcome = "cancelled"
@@ -204,6 +223,8 @@ class RuntimeRecorder:
                                             response=response))
 
     def tool(self, name, status, duration=None, result=None):
+        if self.gate is not None:
+            self.gate.tool(status, result)
         if status == "budget_skipped":
             self.budget_skips += 1
         if len(self.tools) >= TRACE_LIMIT:
@@ -214,7 +235,7 @@ class RuntimeRecorder:
         name = name if type(name) is str and name in self.allowed_tools else None
         completeness = None
         codes = ["tool_call_limit_exceeded"] if status == "budget_skipped" else []
-        if result is not None:
+        if result is not None and status != "budget_skipped":
             info = result.completeness
             completeness = dict(returned=info.returned, total=info.total, truncated=info.truncated)
             codes = sorted({item.code for item in result.diagnostics if type(item.code) is str

@@ -12,9 +12,11 @@ from typing import Awaitable, Callable, Mapping
 
 from pydantic import ValidationError
 
+from benchmarks.benchmark_logs import LogEvidence, protect_logs
 from benchmarks.runners.direct_composition import DirectComposition, InvalidFinalAnalysis, SessionCloseFailed
 from benchmarks.runners.direct_input import PreparedDirectInput
 from benchmarks.runners.technical_run import TechnicalCheck, TechnicalError
+from core_server.logic import orchestrator as production_orchestrator
 from response_models.models import LLMAnalysis
 
 _SHA = frozenset("0123456789abcdef")
@@ -206,7 +208,31 @@ def _envelope(spec: DirectRunSpec, composition: DirectComposition, status: str,
 
 async def execute_direct_run(spec: DirectRunSpec, prepared: PreparedDirectInput, composition: DirectComposition,
                              *, monotonic: Callable[[], float] = time.perf_counter,
-                             _startup: Callable[[], Awaitable[None]] | None = None) -> DirectTechnicalEnvelope:
+                             _startup: Callable[[], Awaitable[None]] | None = None,
+                             _validate_started: Callable[[], None] | None = None) -> DirectTechnicalEnvelope:
+    runtime = composition.orchestrator.runtime if isinstance(composition, DirectComposition) else None
+    gate = runtime.gate if runtime is not None else None
+    if gate is not None:
+        gate.bind(composition, _startup is not None)
+    with protect_logs(production_orchestrator.log, gate.logs if gate is not None else LogEvidence()):
+        envelope = await _execute_direct_run(spec, prepared, composition, monotonic=monotonic,
+                                             _startup=_startup, _validate_started=_validate_started)
+    if gate is None:
+        return envelope
+    status = gate.verdict(envelope.status, runtime)
+    if status is None:
+        return envelope
+    if status == "failed":
+        checks = tuple(TechnicalCheck(f"stage3_{code}", False) for code in sorted(gate.violations))
+        error = (envelope.error if envelope.status == "failed" else None) or TechnicalError(
+            "stage3_contract_violation", "A benchmark boundary violated its contract.")
+    else:
+        checks = (TechnicalCheck("stage3_observation_available", False),)
+        error = TechnicalError("stage3_observation_missing", "A required benchmark observation was unavailable.")
+    return _envelope(spec, composition, status, (*envelope.checks, *checks), envelope.total_seconds, error)
+
+
+async def _execute_direct_run(spec, prepared, composition, *, monotonic, _startup, _validate_started):
     try: started = float(monotonic())
     except Exception: started = 0.0
     preflight = _startup is not None
@@ -247,9 +273,18 @@ async def execute_direct_run(spec: DirectRunSpec, prepared: PreparedDirectInput,
             preflight = True
             if not _runtime_matches(composition):
                 raise ValueError("Direct execution state did not match its configuration")
+            if _validate_started is not None:
+                _validate_started()
             prepared.revalidate()
             preflight = False
         result = await composition.runner.execute(prepared.harness_request(spec.tenant_id, spec.event_id))
+        runtime = composition.orchestrator.runtime
+        gate = runtime.gate if runtime is not None else None
+        if gate is not None:
+            if result.unique_id is None or gate.logs.task_id is None:
+                gate.missing.add("task_id")
+            else:
+                gate.check(result.unique_id == gate.logs.task_id, "lifecycle")
         try:
             analysis = LLMAnalysis.model_validate_json(result.content).model_dump(mode="json")
         except ValidationError:

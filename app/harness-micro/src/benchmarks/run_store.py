@@ -10,11 +10,10 @@ import uuid
 from pathlib import Path, PurePosixPath, PureWindowsPath
 
 import jsonschema
-from pydantic import ValidationError
 
 from benchmarks.runners.technical_run import TechnicalRunEnvelope
 from benchmarks.runners.direct_run import DirectTechnicalEnvelope
-from benchmarks.runtime_telemetry import IDENTITY, RuntimeTelemetry
+from benchmarks.run_result import checked_telemetry, encode_run_result
 
 
 _WINDOWS_FORBIDDEN = frozenset('<>:"/\\|?*')
@@ -162,23 +161,9 @@ def _direct_run_target(run_id: str, runs_root: Path) -> Path:
     return target
 
 
-def _encode_telemetry(telemetry: dict, envelope: dict) -> bytes:
-    try:
-        checked = RuntimeTelemetry.model_validate(telemetry).model_dump(mode="json")
-    except ValidationError:
-        raise ValueError("invalid runtime telemetry schema") from None
-    effective = envelope["effective_configuration"]
-    if (any(checked[key] != envelope[key] for key in IDENTITY)
-            or checked["limits"] != dict(tool_budget=effective["tool_budget"], **effective["limits"])):
-        raise ValueError("runtime telemetry identity or limits did not match envelope")
-    if any(row["name"] is not None and row["name"] not in effective["toolset"]["tools"] for row in checked["tools"]):
-        raise ValueError("runtime telemetry tool did not match effective toolset")
-    return (json.dumps(checked, ensure_ascii=False, sort_keys=True, separators=(",", ":"), allow_nan=False) + "\n").encode()
-
-
 def save_direct_technical_run(envelope: DirectTechnicalEnvelope, runs_root: Path, *,
-                              telemetry: dict | None = None) -> Path:
-    """Validate and write a direct envelope without changing the legacy store API."""
+                              telemetry: dict | None = None, run_result: dict | None = None) -> Path:
+    """Publish the envelope and supplied sidecars together; return the envelope path."""
     if not isinstance(envelope, DirectTechnicalEnvelope):
         raise TypeError("envelope must be a DirectTechnicalEnvelope")
     target = _direct_run_target(envelope.run_id, runs_root)
@@ -191,8 +176,14 @@ def save_direct_technical_run(envelope: DirectTechnicalEnvelope, runs_root: Path
     except (OSError, UnicodeError, json.JSONDecodeError, jsonschema.ValidationError) as error:
         raise ValueError("invalid direct technical run envelope") from error
     files = {"direct_technical_run.json": encoded}
+    if run_result is not None and telemetry is None:
+        raise ValueError("run result publication requires runtime telemetry")
     if telemetry is not None:
-        files["runtime_telemetry.json"] = _encode_telemetry(telemetry, payload)
+        trace = checked_telemetry(telemetry, payload)
+        files["runtime_telemetry.json"] = (json.dumps(trace.model_dump(mode="json"), ensure_ascii=False,
+            sort_keys=True, separators=(",", ":"), allow_nan=False) + "\n").encode()
+        if run_result is not None:
+            files["run_result.json"] = encode_run_result(run_result, payload, trace)
     temporary = root / f".direct-run.{uuid.uuid4().hex}.tmp"
     created = False
     opened = []

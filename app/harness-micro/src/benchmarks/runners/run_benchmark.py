@@ -1,11 +1,13 @@
-"""Run one explicitly configured direct benchmark and publish its envelope."""
+"""Run one explicitly configured direct benchmark and publish its artifacts."""
 
 from pathlib import Path
 
 from benchmarks.artifacts import _inside, _tree_files, load_artifact_bundle, stage_artifact_bundle
 from benchmarks.config import BenchmarkConfig
 from benchmarks.project import load_project
+from benchmarks.run_result import TransportEvidence, build_run_result
 from benchmarks.run_store import _direct_run_target, save_direct_technical_run
+from benchmarks.runners.analyzer_connector import AnalyzerConnector, analyzer_http_snapshot
 from benchmarks.runners.direct_composition import _compose_direct
 from benchmarks.runners.direct_input import DERIVED_SOURCE_INDEX_NAME, prepare_direct_input
 from benchmarks.runners.direct_run import DirectRunSpec, execute_direct_run
@@ -84,15 +86,27 @@ async def run_benchmark(
         resolved = resolve_run_configuration(config, configuration_id)
     except ValueError:
         raise ValueError("invalid or unknown benchmark configuration") from None
+    if isinstance(connector, AnalyzerConnector):
+        connector._validate_configuration(resolved)
     spec = DirectRunSpec(run_id, tenant_id, event_id, card.project_id, resolved.configuration_id,
                          resolved.configuration_sha256, staged.project_fingerprint, repeat)
     # Also validates the exact selected/required context profiles and source index.
     prepared = prepare_direct_input(staged, resolved, runtime_directory)
-    runtime_trace = RuntimeRecorder(resolved.analyzer_model, resolved.tools)
+    runtime_trace = RuntimeRecorder(resolved.analyzer_model, resolved.tools, strict=True)
     composition = _compose_direct(resolved, connector=connector, collector=collector, runtime=runtime_trace)
-    envelope = await execute_direct_run(spec, prepared, composition,
-                                       _startup=lambda: composition.core.start(resolved.provider_url, api_key))
-    return save_direct_technical_run(envelope, runs_root, telemetry=runtime_trace.snapshot(envelope))
+    envelope = await execute_direct_run(
+        spec, prepared, composition,
+        _startup=lambda: composition.core.start(resolved.provider_url, api_key),
+        _validate_started=(lambda: connector._validate_configuration(resolved))
+        if isinstance(connector, AnalyzerConnector) else None,
+    )
+    if isinstance(connector, AnalyzerConnector):
+        connector._validate_configuration(resolved)
+    telemetry = runtime_trace.snapshot(envelope)
+    http = analyzer_http_snapshot(connector)
+    transport = TransportEvidence(provider_retries=http["http_retries"]) if http is not None else None
+    result = build_run_result(card, resolved, envelope, telemetry, transport=transport, judge_config=config.judge)
+    return save_direct_technical_run(envelope, runs_root, telemetry=telemetry, run_result=result)
 
 
 __all__ = ["run_benchmark"]

@@ -1,5 +1,6 @@
 import asyncio
 import hashlib
+import io
 import json
 import os
 import shutil
@@ -8,13 +9,16 @@ from dataclasses import replace
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import AsyncMock
+from uuid import uuid4
 
+import httpx
 import jsonschema
 import pytest
 
 from benchmarks.config import load_config
 from benchmarks import run_store
 from benchmarks.runners import direct_composition
+from benchmarks.runners.analyzer_connector import AnalyzerConnector
 from benchmarks.runners.direct_input import DERIVED_SOURCE_INDEX_NAME
 from benchmarks.runners.response_collector import ResponseCollector, ResponseObservation
 from benchmarks.runners.run_benchmark import run_benchmark
@@ -24,6 +28,7 @@ from benchmarks.tests.test_artifacts import PROJECT_FINGERPRINT, _write_opaque_e
 from benchmarks.tests.test_direct_run import _Connector, _answer
 from core_server.logic import orchestrator
 from response_models.models import FunctionCall, ToolCall
+from utils.logger.custom_logger import CustomLogger
 
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -34,7 +39,12 @@ REPOSITORY = "package_b/repository.py"
 
 @pytest.fixture(autouse=True)
 def discard_orchestrator_logs(monkeypatch):
-    # No DB flush, console write, or Mock call history containing raw responses.
+    # Exercise the real scoped sinks without a DB or terminal write.
+    logger = CustomLogger(f"benchmark-run-test-{uuid4()}", stream=io.StringIO())
+    db_records = []
+    monkeypatch.setattr(logger._db_handler, "emit", db_records.append)
+    monkeypatch.setattr(orchestrator, "log", logger)
+
     class Sink:
         def __getattr__(self, _):
             return lambda *args, **kwargs: None
@@ -43,8 +53,9 @@ def discard_orchestrator_logs(monkeypatch):
             pass
 
     sink = Sink()
-    monkeypatch.setattr(orchestrator, "log", sink)
     monkeypatch.setattr(direct_composition, "log", sink)
+    yield
+    assert db_records == []
 
 
 def _arguments(tmp_path, card, manifest, configuration_id="baseline"):
@@ -92,13 +103,40 @@ def generated(tmp_path):
     return _arguments(tmp_path, card, manifest_path)
 
 
-def _call(name, arguments):
-    return ToolCall(id=name, function=FunctionCall(name=name, arguments=json.dumps(arguments)))
+def _call(name, arguments, *, call_id=None):
+    return ToolCall(id=call_id or name, function=FunctionCall(name=name, arguments=json.dumps(arguments)))
+
+
+@pytest.mark.parametrize("field,value", [("_temperature", -1), ("_max_retries", -1)])
+def test_managed_configuration_mismatch_is_preflight(generated, monkeypatch, field, value):
+    resolved = resolve_run_configuration(generated["config"], generated["configuration_id"])
+    connector = AnalyzerConnector(resolved)
+    monkeypatch.setattr(connector, field, value)
+    connect = AsyncMock()
+    monkeypatch.setattr(connector, "connect", connect)
+    with pytest.raises(ValueError, match="Managed analyzer settings"):
+        asyncio.run(run_benchmark(**dict(generated, connector=connector)))
+    connect.assert_not_called()
+    assert list(generated["runs_root"].iterdir()) == []
+
+
+def test_managed_configuration_drift_during_startup_blocks_publication(generated, monkeypatch):
+    resolved = resolve_run_configuration(generated["config"], generated["configuration_id"])
+    connector = AnalyzerConnector(resolved)
+
+    async def connect(*_):
+        connector._max_retries += 1
+        raise RuntimeError("startup error")
+
+    monkeypatch.setattr(connector, "connect", connect)
+    with pytest.raises(ValueError, match="Managed analyzer settings"):
+        asyncio.run(run_benchmark(**dict(generated, connector=connector)))
+    assert list(generated["runs_root"].iterdir()) == []
 
 
 def _persisted(path, args, expected_status="passed"):
     assert path == args["runs_root"] / "run-1" / "direct_technical_run.json"
-    assert {entry.name for entry in path.parent.iterdir()} == {path.name, "runtime_telemetry.json"}
+    assert {entry.name for entry in path.parent.iterdir()} == {path.name, "runtime_telemetry.json", "run_result.json"}
     schema = json.loads((ROOT / "schemas" / "direct_technical_run.schema.json").read_text(encoding="utf-8"))
     payload = json.loads(path.read_text(encoding="utf-8"))
     jsonschema.Draft202012Validator(schema).validate(payload)
@@ -108,6 +146,14 @@ def _persisted(path, args, expected_status="passed"):
     trace = _telemetry(path)
     RuntimeTelemetry.model_validate(trace)
     assert {key: trace[key] for key in IDENTITY} == {key: payload[key] for key in IDENTITY}
+    result = json.loads(path.with_name("run_result.json").read_bytes())
+    schema = json.loads((ROOT / "schemas" / "run_result.schema.json").read_bytes())
+    jsonschema.Draft202012Validator(schema, format_checker=jsonschema.FormatChecker()).validate(result)
+    assert result["technical_result"] == {key: payload[key] for key in ("status", "checks", "error")}
+    assert result["llm_analysis"] == payload["llm_analysis"]
+    assert (result["deterministic_evaluation"] is not None) == (expected_status == "passed")
+    assert result["judge_config"]["model"] == args["config"].judge.model
+    assert result["judge_evaluations"] == []
     return payload
 
 
@@ -208,6 +254,7 @@ def test_offline_runner_collects_returns_with_retry(generated, monkeypatch):
     assert response["model_marker"] == "other"
     assert response["response_id_sha256"] == hashlib.sha256(b"private-response-id").hexdigest()
     assert (trace["session_retry_calls"], trace["iterations"], trace["tool_calls_used"]) == (1, 2, 1)
+    assert json.loads(path.with_name("run_result.json").read_bytes())["analyzer_provider"]["provider_retries"] is None
     assert trace["finalization_reason"] == "model_stop"
     assert trace["tools"][0]["name"] == "GET-CONTENT"
     assert trace["tools"][0]["status"] == "success"
@@ -215,6 +262,34 @@ def test_offline_runner_collects_returns_with_retry(generated, monkeypatch):
     assert all(marker not in serialized for marker in ("private provider text", "private-model", "private-response-id", SERVICE, "FILEPATH"))
     with pytest.raises(ValueError, match="single-use"):
         asyncio.run(run_benchmark(**generated, collector=collector))
+
+
+def test_managed_http_retry_is_published_separately_from_session_retries(generated):
+    resolved = resolve_run_configuration(generated["config"], generated["configuration_id"])
+    bodies = []
+    answers = iter((
+        _answer("tool_calls", calls=[_call("GET-CONTENT", {"FILEPATH": SERVICE})]),
+        _answer("stop", content="done"),
+        _answer("stop", content='{"issues":[],"strengths":[]}'),
+    ))
+
+    def handle(request):
+        assert request.headers["Authorization"] == "Bearer offline"
+        bodies.append(request.content)
+        if len(bodies) == 1:
+            return httpx.Response(503)
+        return httpx.Response(200, json=next(answers).model_dump(mode="json"))
+
+    async def exercise():
+        async with AnalyzerConnector(resolved, transport=httpx.MockTransport(handle)) as connector:
+            return await run_benchmark(**(generated | {"connector": connector}))
+
+    path = asyncio.run(exercise())
+    _persisted(path, generated)
+    assert len(bodies) == 4 and bodies[0] == bodies[1]
+    assert _telemetry(path)["session_retry_calls"] == 0
+    result = json.loads(path.with_name("run_result.json").read_bytes())
+    assert result["analyzer_provider"]["provider_retries"] == 1
 
 
 @pytest.mark.parametrize("fail", [False, True])
@@ -228,6 +303,8 @@ def test_direct_run_persists_and_closes(generated, fail):
     original = path.read_bytes()
     sidecar = path.with_name("runtime_telemetry.json")
     original_sidecar = sidecar.read_bytes()
+    result = path.with_name("run_result.json")
+    original_result = result.read_bytes()
     if fail:
         trace = _telemetry(path)
         assert [(row["stage"], row["outcome"]) for row in trace["operations"]][-2:] == [
@@ -245,6 +322,7 @@ def test_direct_run_persists_and_closes(generated, fail):
     assert not generated["staging_directory"].exists()
     assert path.read_bytes() == original
     assert sidecar.read_bytes() == original_sidecar
+    assert result.read_bytes() == original_result
 
 
 def test_offline_tool_budget_skips_are_not_tool_execution(generated):
@@ -252,7 +330,10 @@ def test_offline_tool_budget_skips_are_not_tool_execution(generated):
     count = resolve_run_configuration(generated["config"], "baseline").tool_budget
 
     async def start(messages, tools):
-        return _answer("tool_calls", calls=[_call("GET-CONTENT", {"FILEPATH": SERVICE}) for _ in range(count + 2)])
+        return _answer("tool_calls", calls=[
+            _call("GET-CONTENT", {"FILEPATH": SERVICE}, call_id=f"call-{index}")
+            for index in range(count + 2)
+        ])
 
     session.send_start = start
     path = asyncio.run(run_benchmark(**generated))
@@ -329,6 +410,37 @@ def test_connect_mutation_is_preflight_and_does_not_publish(generated, mutation,
     assert not list(generated["runs_root"].iterdir())
 
 
+def test_successful_managed_connect_with_temperature_drift_is_preflight(generated):
+    resolved = resolve_run_configuration(generated["config"], generated["configuration_id"])
+    requests = []
+
+    def handle(request):
+        requests.append(request)
+        return httpx.Response(400)
+
+    async def run():
+        async with AnalyzerConnector(resolved, transport=httpx.MockTransport(handle)) as connector:
+            original_connect = connector.connect
+
+            async def connect(url, apikey):
+                await original_connect(url, apikey)
+                # The baseline may omit temperature; always choose a distinct value.
+                connector._temperature = 0.1 if resolved.temperature != 0.1 else 0.2
+
+            connector.connect = AsyncMock(side_effect=connect)
+            connector.create_session = AsyncMock(wraps=connector.create_session)
+            with pytest.raises(ValueError, match="Managed analyzer settings"):
+                await run_benchmark(**dict(generated, connector=connector))
+            connector.connect.assert_awaited_once()
+            assert connector._send_request is not None
+            assert connector._temperature != resolved.temperature
+            connector.create_session.assert_not_called()
+
+    asyncio.run(run())
+    assert requests == []
+    assert list(generated["runs_root"].iterdir()) == []
+
+
 async def _hang(*args):
     await asyncio.Future()
 
@@ -367,7 +479,7 @@ def test_close_timeout_prevents_passed_after_successful_analysis(generated):
 
 
 @pytest.mark.parametrize("hang_close", [False, True])
-def test_runtime_deadline_publishes_partial_pair(generated, hang_close):
+def test_runtime_deadline_publishes_partial_trace(generated, hang_close):
     session = _script(generated)
     _set_timeout(generated, 1)
     if hang_close:
@@ -438,12 +550,13 @@ def test_sidecar_validation_prevents_publication(generated, monkeypatch, damage)
     assert not list(generated["runs_root"].iterdir())
 
 
-def test_sidecar_write_failure_rolls_back_both_outputs(generated, monkeypatch):
+@pytest.mark.parametrize("sidecar", ["runtime_telemetry.json", "run_result.json"])
+def test_sidecar_write_failure_rolls_back_publication(generated, monkeypatch, sidecar):
     _script(generated)
     real_open = run_store.os.open
 
     def fail_sidecar(file, *args, **kwargs):
-        if isinstance(file, Path) and file.name == "runtime_telemetry.json":
+        if isinstance(file, Path) and file.name == sidecar:
             assert (file.parent / "direct_technical_run.json").is_file()
             assert not (generated["runs_root"] / generated["run_id"]).exists()
             raise OSError("simulated sidecar write failure")
@@ -455,7 +568,7 @@ def test_sidecar_write_failure_rolls_back_both_outputs(generated, monkeypatch):
     assert not list(generated["runs_root"].iterdir())
 
 
-def test_pair_is_complete_before_atomic_publish(generated, monkeypatch):
+def test_three_files_are_complete_before_atomic_publish(generated, monkeypatch):
     _script(generated)
     publish = run_store._rename_directory_no_replace
     calls = []
@@ -463,7 +576,7 @@ def test_pair_is_complete_before_atomic_publish(generated, monkeypatch):
     def observe(source, target):
         assert not target.exists()
         assert {entry.name for entry in source.iterdir()} == {
-            "direct_technical_run.json", "runtime_telemetry.json",
+            "direct_technical_run.json", "runtime_telemetry.json", "run_result.json",
         }
         envelope = json.loads((source / "direct_technical_run.json").read_bytes())
         telemetry = _telemetry(source / "direct_technical_run.json")

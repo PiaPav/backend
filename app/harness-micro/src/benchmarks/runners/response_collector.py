@@ -1,4 +1,4 @@
-"""In-memory observation of benchmark session returns, not provider requests."""
+"""Observe connector/session boundaries, not the underlying provider transport."""
 
 from dataclasses import dataclass
 from typing import Literal
@@ -69,16 +69,18 @@ class ResponseCollector:
 
 
 class _ObservedSession(AbstractLLMSession):
-    def __init__(self, session: AbstractLLMSession, collector: ResponseCollector | None, runtime=None):
+    def __init__(self, session: AbstractLLMSession, collector: ResponseCollector | None, runtime=None, session_id=None):
         self._session = session
         self._collector = collector
         self._runtime = runtime
+        self._session_id = session_id
 
     async def _invoke(self, stage, **kwargs):
         def call():
             return getattr(self._session, stage)(**kwargs)
 
-        answer = await call() if self._runtime is None else await self._runtime.operation(stage, call)
+        answer = (await call() if self._runtime is None else await self._runtime.operation(
+            stage, getattr(self._session, stage), _session_id=self._session_id, **kwargs))
         if self._collector is not None:
             self._collector._record(stage, answer)
         return answer
@@ -118,7 +120,7 @@ class ObservedConnector(LLMConnectorInterface):
         session = await self._invoke("create", "create_session", unique_id)
         if session is None or (self._collector is None and self._runtime is None):
             return session
-        return _ObservedSession(session, self._collector, self._runtime)
+        return _ObservedSession(session, self._collector, self._runtime, unique_id)
 
     async def close_session(self, session_id: int) -> bool:
         return await self._invoke("close", "close_session", session_id)
