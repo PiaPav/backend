@@ -91,9 +91,15 @@
     const state = {mode:'runs',page:1,limit:50,sort:'started_at',order:'desc',filters:new URLSearchParams(),total:0};
     let request = null, sequence = 0, timer = null, selected = null;
     let accessToken = null, authGeneration = 0, rawController = null;
+    let accountsController = null, accountsSequence = 0;
+    const saveControllers = new Set();
     function endSession(message='') {
         ++authGeneration; accessToken=null; ++sequence; ++rawSequence;
         request?.abort(); request=null; rawController?.abort(); rawController=null;
+        cancelAccounts();
+        for(const controller of saveControllers) controller.abort();
+        saveControllers.clear();
+        $('accountsPanel').hidden=true; $('accountsList').replaceChildren(); $('accountsStatus').textContent='';
         clearInterval(timer); timer=null; $('auto').checked=false;
         if($('detail').open) $('detail').close();
         selected=null; rawValue=null;
@@ -124,7 +130,7 @@
             const data=await response.json(); if(generation!==authGeneration) return;
             if(typeof data.access_token!=='string'||!data.access_token) throw new Error('Сервер не вернул access token');
             accessToken=data.access_token;
-            const probe=await adminFetch(api+'/runs?limit=1');
+            const probe=await adminFetch(api+'/access');
             if(!probe.ok) throw new Error(`Ошибка проверки доступа: HTTP ${probe.status}`);
             if(generation!==authGeneration) return;
             $('loginPanel').hidden=true; $('viewer').hidden=false; await load();
@@ -132,7 +138,64 @@
         finally {if(generation===authGeneration) $('signIn').disabled=false;}
     };
     $('logout').onclick=()=>endSession();
-    $('accountsToggle').onclick=async()=>{const panel=$('accountsPanel');panel.hidden=!panel.hidden;if(panel.hidden||!accessToken)return;try{const response=await adminFetch('/v1/admin/accounts');if(!response.ok)throw new Error(`HTTP ${response.status}`);const data=await response.json();$('accountsStatus').textContent=`Месяц ${data.month}`;const root=$('accountsList');root.replaceChildren();for(const account of data.accounts){const card=el('section');card.className='panel';card.append(el('strong',`${account.login} · ${account.name} ${account.surname} (${account.role})`));card.append(el('p',`Токены: ${account.used_tokens} / ${account.monthly_token_limit??'без лимита'} · остаток ${account.remaining_tokens??'∞'}`));const limit=el('input');limit.type='number';limit.min='0';limit.placeholder='Месячный лимит';limit.value=account.monthly_token_limit??'';const save=el('button','Сохранить лимит');save.onclick=async()=>{const value=limit.value===''?null:Number(limit.value);const r=await adminFetch(`/v1/admin/accounts/${account.id}/limit`,{method:'PUT',headers:{'Content-Type':'application/json'},body:JSON.stringify({monthly_token_limit:value})});if(!r.ok){$('accountsStatus').textContent='Не удалось сохранить лимит';return;} $('accountsToggle').click();$('accountsToggle').click();};card.append(limit,save);for(const project of account.projects)card.append(el('p',`Проект ${project.id}: ${project.name} · ${project.status} · ${project.used_tokens} токенов`));root.append(card);}}catch(error){$('accountsStatus').textContent='Ошибка: '+error.message;}};
+    function cancelAccounts() {
+        ++accountsSequence; accountsController?.abort(); accountsController=null;
+    }
+    async function saveLimit(accountId, input, button) {
+        const generation=authGeneration, current=accountsSequence;
+        const active=()=>generation===authGeneration && current===accountsSequence && !$('accountsPanel').hidden;
+        if(!accessToken || !active() || button.disabled) return;
+        const text=input.value.trim(), value=text===''?null:Number(text);
+        if(value!==null && (!Number.isSafeInteger(value) || value<0)) {
+            $('accountsStatus').textContent='Лимит должен быть целым неотрицательным числом'; return;
+        }
+        const controller=new AbortController(); saveControllers.add(controller); button.disabled=true;
+        try {
+            const response=await adminFetch(`/v1/admin/accounts/${accountId}/limit`, {
+                method:'PUT', headers:{'Content-Type':'application/json'},
+                body:JSON.stringify({monthly_token_limit:value}), signal:controller.signal,
+            });
+            if(!response.ok) throw new Error(`Не удалось сохранить лимит: HTTP ${response.status}`);
+            // Another successful save may already have refreshed the panel.
+            // Each completed write still needs a refresh in the same session.
+            if(generation===authGeneration && !$('accountsPanel').hidden) await loadAccounts();
+        } catch(error) {
+            if(error.name!=='AbortError' && active()) $('accountsStatus').textContent='Ошибка: '+error.message;
+        } finally {saveControllers.delete(controller); button.disabled=false;}
+    }
+    async function loadAccounts() {
+        if(!accessToken || $('accountsPanel').hidden) return;
+        cancelAccounts(); const controller=new AbortController(); accountsController=controller;
+        const current=accountsSequence, generation=authGeneration;
+        const active=()=>current===accountsSequence && generation===authGeneration && !$('accountsPanel').hidden;
+        $('accountsList').replaceChildren(); $('accountsStatus').textContent='Загрузка…';
+        try {
+            const response=await adminFetch('/v1/admin/accounts',{signal:controller.signal});
+            if(!response.ok) throw new Error(`HTTP ${response.status}`);
+            const data=await response.json();
+            if(!active()) return;
+            $('accountsStatus').textContent=`Месяц ${data.month}`;
+            const root=$('accountsList');
+            for(const account of data.accounts) {
+                const card=el('section'); card.className='panel';
+                card.append(el('strong',`${account.login} · ${account.name} ${account.surname} (${account.role})`));
+                card.append(el('p',`Токены: ${account.used_tokens} / ${account.monthly_token_limit??'без лимита'} · остаток ${account.remaining_tokens??'∞'}`));
+                const limit=el('input'); limit.type='number'; limit.min='0'; limit.step='1';
+                limit.placeholder='Месячный лимит'; limit.value=String(account.monthly_token_limit??'');
+                const save=el('button','Сохранить лимит'); save.onclick=()=>saveLimit(account.id,limit,save);
+                card.append(limit,save);
+                for(const project of account.projects) card.append(el('p',`Проект ${project.id}: ${project.name} · ${project.status} · ${project.used_tokens} токенов`));
+                root.append(card);
+            }
+        } catch(error) {
+            if(error.name!=='AbortError' && active()) $('accountsStatus').textContent='Ошибка: '+error.message;
+        } finally {if(current===accountsSequence) accountsController=null;}
+    }
+    $('accountsToggle').onclick=async()=>{
+        const panel=$('accountsPanel'); panel.hidden=!panel.hidden;
+        if(panel.hidden) {cancelAccounts(); return;}
+        await loadAccounts();
+    };
     function el(tag, text, cls) {const n = document.createElement(tag); if(text !== undefined) n.textContent = text; if(cls) n.className = cls; return n;}
     function format(key,value) {
         if(value === null || value === undefined) return '—';
