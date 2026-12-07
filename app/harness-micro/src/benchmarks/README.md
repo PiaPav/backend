@@ -149,9 +149,40 @@ engine получают один отфильтрованный registry. Фор
 Для ручной сверки удобно дополнительно использовать `dependency.files` для
 импортов, `metrics.quality` для сложности, `metrics.objects` и граф вызовов для
 класса; это не обязательные стартовые профили. Тесты сверяют требования к
-данным и конфигурации, а не способность модели найти дефект. Из готовых
-экспортов принят только `import_cycle`; для остальных пяти проверены карточки
-и исходные свидетельства, но не содержимое графовых и метрических артефактов.
+данным и конфигурации, а не способность модели найти дефект.
+
+Приняты экспорты всех шести проектов. В `complex_function` метрики связывают
+`prepare_checkout` с цикломатической сложностью 12; в `coupled_class` у
+`OperationsDesk` в экспорте WMC 6 и RFC 4, а `calls.detailed` показывает семь
+динамических мест вызова, не семь точных рёбер. В `layer_violation` подтверждено
+направление импорта, в `mixed_project` — три исходных фрагмента, в
+`clean_project` — два точных вызова из `render_timesheet`. Числа фиксируют
+содержимое принятого экспорта, а не обязательный текст ответа модели.
+
+Для воспроизводимой упаковки предоставленного экспорта выполните из
+`app/harness-micro/src` (целевой каталог должен отсутствовать):
+
+```powershell
+& ../.venv/Scripts/python.exe -m benchmarks.package_stage2_export `
+  benchmarks/producer_exports/complex_function `
+  benchmarks/projects/complex_function/benchmark.yml `
+  benchmarks/runs/bundle-complex_function
+```
+
+Для остальных проектов замените ID. CLI возвращает путь к `manifest.json` для
+runner. Упаковщик не запускает producers, сверяет исходники по байтам с
+producer index, копирует готовые профили без изменений и адаптирует только
+представление индекса. Проверка согласованности не доказывает происхождение
+артефактов. Приёмочные bundles создаются в локальном временном каталоге pytest;
+они, как и исходные экспорты, не входят в коммит.
+
+Полная офлайн-приёмка локальных экспортов:
+
+```powershell
+$env:BENCHMARK_ACCEPT_LOCAL_EXPORT = '1'
+$env:BENCHMARK_ACCEPT_STAGE2_EXPORTS = '1'
+& ../.venv/Scripts/python.exe -m pytest benchmarks/tests -q --basetemp=benchmarks/runs/pytest-stage2-accept
+```
 
 ## Автономное ядро Этапа 4a
 
