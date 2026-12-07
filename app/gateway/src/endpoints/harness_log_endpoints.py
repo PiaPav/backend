@@ -24,6 +24,13 @@ page_router = APIRouter(tags=["Admin | Harness"])
 TEMPLATE_PATH = Path(__file__).resolve().parent.parent / "templates" / "harness_admin.html"
 
 
+@router.get("/access")
+async def check_admin_access(response: Response) -> dict[str, bool]:
+    """Check administrator access independently of the optional harness database."""
+    response.headers["Cache-Control"] = "no-store"
+    return {"authorized": True}
+
+
 @router.get("/logs", response_model=HarnessLogListData)
 async def get_logs(filters: Annotated[LogFilters, Query()]) -> HarnessLogListData:
     if HarnessDataManager is None:
