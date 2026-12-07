@@ -1,0 +1,287 @@
+import hashlib
+import json
+from dataclasses import asdict
+from pathlib import Path
+
+import pytest
+
+from benchmarks.evaluators.judge import consensus
+from benchmarks.project import Evidence, ExpectedFinding, ProjectOracle, RequiredData
+from benchmarks.reports.build_report import build_report, render_json
+from benchmarks.run_result import build_run_result
+from benchmarks.saved_judging import ORACLE_KEYS, RUBRIC_KEYS, SCOPE_KEYS
+from benchmarks.tests.test_stage3_result import inputs  # noqa: F401 - shared fixture
+
+
+def _project(name, severities=(), *, graph=False):
+    findings = tuple(
+        ExpectedFinding(f"ISSUE-{i:03d}", "test", "low", severity, (f"file{i}.py",), Evidence((), ()),
+                        (f"fixture issue {i}",), RequiredData(graph, False, False), ())
+        for i, severity in enumerate(severities, 1)
+    )
+    return ProjectOracle(1, name, "1.0.0", "fixture", findings, "review", Path(name),
+                         hashlib.sha256(name.encode()).hexdigest())
+
+
+def _slot(project, config, repeat=1):
+    return dict(project_id=project.project_id, project_version=project.project_version,
+                project_sha256=project.project_sha256, configuration_id=config, repeat=repeat,
+                configuration_sha256=hashlib.sha256(config.encode()).hexdigest())
+
+
+@pytest.fixture
+def artifact(inputs):
+    template = build_run_result(*inputs)
+
+    def make(slot, decisions, **kwargs):
+        return _artifact(template, slot, decisions, **kwargs)
+
+    return make
+
+
+def _artifact(template, slot, decisions, *, status="passed", location=2, counts=(0, 0, 0),
+              partial=False, error_vote=False, required_graph=False):
+    identity = f'{slot["project_id"]}-{slot["configuration_id"]}-{slot["repeat"]}'
+    candidates = [dict(finding_index=index, expected_issue_ids=[issue] if issue else [])
+                  for index, (issue, _) in enumerate(decisions)]
+    error = None if status == "passed" else dict(type="execution_error", message="fixture failed")
+    run = dict(template, **slot, run_id=identity, technical_result=dict(status=status, checks=[], error=error),
+               judge_config=dict(template["judge_config"], evaluations_per_finding=len(counts)),
+               llm_analysis=dict(issues=[dict(template["llm_analysis"]["issues"][0],
+                                             title=f"fixture issue {int(issue[6:])}" if issue else "unmatched",
+                                             location=f"file{int(issue[6:])}.py" if issue else None)
+                                         for issue, _ in decisions],
+                                 strengths=[]) if status == "passed" else None,
+               deterministic_evaluation=dict(checks=[], candidate_matches=candidates, violations=[])
+               if status == "passed" else None,
+               usage=dict(template["usage"], total_tokens=9),
+               timings=dict(template["timings"], deterministic_seconds=0))
+    raw = json.dumps(run, indent=1).encode() + b"\n"
+    digest = hashlib.sha256(raw).hexdigest()
+    findings, queue = [], []
+    for index, (issue, score) in enumerate(decisions):
+        result = dict(verdict=("partial" if partial else "confirmed") if issue else "unsupported",
+                      matched_issue_id=issue, category_score=2, location_score=location, evidence_score=score,
+                      severity_score=2, recommendation_score=2, confidence=1, unsupported_claims=[])
+        evaluations = [dict(finding_index=index, evaluation_repeat=repeat, status="completed", result=dict(result),
+                            unsupported_claim_count=n) for repeat, n in enumerate(counts, 1)]
+        if error_vote:
+            evaluations[0] = dict(finding_index=index, evaluation_repeat=1, status="judge_error",
+                                  result=None, reason="fixture_evaluation_failed")
+        decision = consensus(evaluations, run["judge_config"]["confidence_threshold"], len(counts))
+        findings.append(dict(candidates[index], status="judged", evaluations=evaluations, consensus=asdict(decision),
+                             evidence=dict(source=dict(status="missing", reason="outside_effective_scope"),
+                                           graph=dict(status="missing", reason="not_replayed"),
+                                           metrics=dict(status="missing", reason="not_replayed"))))
+        reasons = (["unresolved_consensus"] if decision.requires_human_review else []) + (
+            ["required_graph_missing"] if required_graph else [])
+        if reasons:
+            queue.append(dict(candidates[index], reasons=reasons))
+    judge = dict(schema_version=1, run_id=identity, run_sha256=digest, mode="fixture", findings=findings,
+                 oracle={key: run[key] for key in ORACLE_KEYS},
+                 rubric={key: run["judge_config"][key] for key in RUBRIC_KEYS},
+                 effective_scope=dict({key: run[key] for key in SCOPE_KEYS}, tools=[],
+                                      graph_profile_id="fixture", metrics_profile_id="fixture",
+                                      source_access_configured=False), reviewer_queue=queue)
+    return raw, judge, raw
+
+
+def test_pooled_fixture_math_and_stable_replay(tmp_path, artifact):
+    defect, clean = _project("defect", ("medium", "low", "low")), _project("clean_project")
+    baseline, baseline_clean, variant, variant_clean = [
+        _slot(project, config) for config in ("baseline", "variant") for project in (defect, clean)
+    ]
+    slots = [baseline, baseline_clean, variant, variant_clean]
+    plan = dict(schema_version=1, slots=slots)
+    inputs = [
+        artifact(baseline, [("ISSUE-001", 3)]),
+        artifact(baseline_clean, []),
+        artifact(variant, [("ISSUE-001", 2), ("ISSUE-001", 1), ("ISSUE-001", 1),
+                           ("ISSUE-002", 1), (None, 3)], location=1),
+        artifact(variant_clean, [(None, 3)]),
+    ]
+    runs, judges, raw = zip(*inputs)
+    report = build_report(plan, [defect, clean], runs, judges)
+    base = report["configurations"]["baseline"]["quality"]
+    other = report["configurations"]["variant"]["quality"]
+    assert base["recall"] == .5
+    assert base["q"] == pytest.approx(.775)  # .45 * .5 + .55
+    assert other["recall"] == .75  # (2 + 1) / (2 + 1 + 1), not inflated by duplicates
+    assert other["precision"] == pytest.approx(4 / 6)
+    assert other["unsupported_proxy"] == pytest.approx(2 / 6)
+    assert other["clean_fp_rate"] == 1
+    assert other["scores"]["evidence_score"] == pytest.approx(5 / 18)
+    assert other["scores"]["location_score"] == pytest.approx(4 / 12)
+    assert other["scores"]["recommendation_score"] == other["scores"]["severity_score"] == 4 / 6
+    assert other["q"] == pytest.approx(.6125)  # .45*3/4 + .25*4/6 + .15*5/18 + .10*4/12 + .05*4/6
+    variant_report = report["configurations"]["variant"]
+    assert variant_report["detection_by_issue"]["defect"]["ISSUE-001"] == dict(
+        assessed_runs=1, detected_runs=1, detection_rate=1)
+    assert variant_report["per_run_q"]["median"] == pytest.approx(.6675)
+    assert variant_report["per_run_q"]["spread"] == 0
+    assert report["baseline_deltas"]["variant"]["q"] == pytest.approx(-.1625)
+    assert report["selection"] is report["recommendation"] is None
+    usage = report["configurations"]["variant"]["analyzer_usage"]
+    assert usage["cost"] is None
+    assert usage["tokens"]["total_tokens"] == dict(observed_runs=2, observed_total=18)
+
+    run_path, judge_path = tmp_path / "run.json", tmp_path / "judge.json"
+    run_path.write_bytes(raw[0])
+    judge_path.write_text(json.dumps(judges[0]), encoding="utf-8")
+    reordered = build_report(dict(schema_version=1, slots=slots[::-1]), [clean, defect],
+                             [*reversed(runs[1:]), run_path], [*reversed(judges[1:]), judge_path])
+    assert render_json(report) == render_json(reordered)
+    assert json.loads(render_json(report)) == report
+    run_path.write_bytes(raw[0] + b" ")
+    with pytest.raises(ValueError, match="run-byte hash"):
+        build_report(plan, [defect, clean], [run_path], [judge_path])
+
+
+def test_incomplete_coverage_and_empty_defective_run(artifact):
+    defect = _project("defect", ("critical",))
+    slots = [_slot(defect, "baseline", repeat) for repeat in range(1, 7)]
+    run_empty, _, _ = artifact(slots[0], [])
+    run_unknown, judge, _ = artifact(slots[1], [("ISSUE-001", 3)], error_vote=True)
+    run_failed, _, _ = artifact(slots[2], [], status="failed")
+    run_missing_judge, _, _ = artifact(slots[3], [("ISSUE-001", 3)])
+    run_confirmed, confirmed, _ = artifact(slots[4], [("ISSUE-001", 3)])
+    report = build_report(dict(schema_version=1, slots=slots), [defect],
+                          [run_empty, run_unknown, run_failed, run_missing_judge, run_confirmed],
+                          [judge, confirmed])["configurations"]["baseline"]
+    assert report["technical"] == dict(planned=6, observed=5, passed=4,
+                                       status_counts=dict(passed=4, failed=1, infrastructure_error=0), missing=1,
+                                       artifact_coverage=5 / 6, success_rate=4 / 5)
+    assert report["adjudication"] == dict(eligible=4, judge_artifacts=2, assessed=2, coverage=.5)
+    assert [row["quality_status"] for row in report["slots"]] == [
+        "assessed", "incomplete_judge", "technical_nonpass", "missing_judge", "assessed", "missing_run"
+    ]
+    assert report["quality"]["counts"]["expected_weight"] == 8
+    assert report["quality"]["recall"] == .5
+    assert report["quality"]["q"] == pytest.approx(.775)  # no clean cohort needed
+
+
+def test_rejects_duplicate_and_unbound_artifacts(artifact):
+    defect = _project("defect", ("high", "low"))
+    slot = _slot(defect, "baseline")
+    plan = dict(schema_version=1, slots=[slot])
+    run, judge, _ = artifact(slot, [("ISSUE-001", 3)])
+    with pytest.raises(ValueError, match="duplicate slot"):
+        build_report(dict(plan, slots=[slot, slot]), [defect], [])
+    with pytest.raises(ValueError, match="duplicate run"):
+        build_report(plan, [defect], [run, run])
+    with pytest.raises(ValueError, match="run identity mismatch"):
+        build_report(plan, [defect], [json.dumps(dict(json.loads(run), project_version="2.0.0")).encode()])
+    with pytest.raises(ValueError, match="duplicate or unbound judge"):
+        build_report(plan, [defect], [run], [judge, judge])
+    with pytest.raises(ValueError, match="finding_index"):
+        build_report(plan, [defect], [run], [dict(judge, findings=judge["findings"] * 2)])
+    judge["findings"][0]["consensus"]["matched_issue_id"] = "ISSUE-002"
+    with pytest.raises(ValueError, match="consensus"):
+        build_report(plan, [defect], [run], [judge])
+
+
+@pytest.mark.parametrize("reason", ["required_graph_missing", "unresolved_consensus"])
+def test_queued_confirmed_finding_is_not_assessed(artifact, reason):
+    graph = reason == "required_graph_missing"
+    defect = _project("defect", ("high",), graph=graph)
+    slot = _slot(defect, "baseline")
+    run, judge, _ = artifact(slot, [("ISSUE-001", 3)], required_graph=graph, error_vote=not graph)
+    group = build_report(dict(schema_version=1, slots=[slot]), [defect], [run], [judge])[
+        "configurations"]["baseline"]
+    assert group["slots"][0]["quality_status"] == "incomplete_judge"
+    assert group["slots"][0]["reviewer_queue"] == judge["reviewer_queue"]
+    assert group["adjudication"]["assessed"] == 0
+    assert group["detection_by_issue"]["defect"]["ISSUE-001"]["detection_rate"] is None
+    for queue in ([], [dict(judge["reviewer_queue"][0], reasons=["free form text"])]):
+        with pytest.raises(ValueError, match="reviewer_queue"):
+            build_report(dict(schema_version=1, slots=[slot]), [defect], [run],
+                         [dict(judge, reviewer_queue=queue)])
+
+
+@pytest.mark.parametrize("counts, expected", [([1, 0, 3], 1), ([0, 1], 0)])
+def test_proxy_uses_strict_majority_of_valid_votes_and_partial_scores_zero(artifact, counts, expected):
+    defect = _project("defect", ("high",))
+    slot = _slot(defect, "baseline")
+    run, judge, _ = artifact(slot, [("ISSUE-001", 3)], counts=counts, partial=True)
+    quality = build_report(dict(schema_version=1, slots=[slot]), [defect], [run], [judge])[
+        "configurations"]["baseline"]["quality"]
+    assert quality["unsupported_proxy"] == expected
+    assert quality["counts"]["unsupported_findings"] == 0
+    assert quality["q"] == 0
+    assert all(value == 0 for value in quality["scores"].values())
+
+
+def test_empty_clean_only_and_explicit_clean_identity(artifact):
+    clean, other = _project("clean_project"), _project("other")
+    clean_slot, other_slot = _slot(clean, "baseline"), _slot(other, "baseline")
+    run, _, _ = artifact(clean_slot, [])
+    other_run, other_judge, _ = artifact(other_slot, [(None, 3)])
+    for slots, runs, judges, proxy in [([clean_slot], [run], [], None),
+                                      ([clean_slot, other_slot], [run, other_run], [other_judge], 1)]:
+        quality = build_report(dict(schema_version=1, slots=slots), [clean, other], runs, judges)[
+            "configurations"]["baseline"]["quality"]
+        assert quality["q"] is None
+        assert quality["unsupported_proxy"] == proxy
+        assert quality["precision"] == (None if proxy is None else 0)
+        assert quality["counts"]["clean_runs"] == 1
+        assert quality["clean_fp_rate"] == 0
+
+
+def test_validates_run_schema_for_path_and_bytes(artifact, tmp_path):
+    defect = _project("defect", ("high",))
+    slot = _slot(defect, "baseline")
+    raw, _, _ = artifact(slot, [])
+    run = json.loads(raw)
+    del run["judge_config"]
+    path = tmp_path / "run_result.json"
+    path.write_text(json.dumps(run), encoding="utf-8")
+    for source in (path, path.read_bytes()):
+        with pytest.raises(ValueError, match="Stage 3 run_result"):
+            build_report(dict(schema_version=1, slots=[slot]), [defect], [source])
+    with pytest.raises(ValueError, match="path or raw bytes"):
+        build_report(dict(schema_version=1, slots=[slot]), [defect], [(run, hashlib.sha256(raw).hexdigest())])
+
+
+@pytest.mark.parametrize("field", ["oracle", "rubric", "effective_scope", "candidates", "repeat_count",
+                                   "repeat_order", "decision", "graph"])
+def test_rejects_inconsistent_replay_artifacts(artifact, field):
+    defect = _project("defect", ("high", "low"))
+    slot = _slot(defect, "baseline")
+    raw, judge, _ = artifact(slot, [("ISSUE-001", 3)])
+    finding = judge["findings"][0]
+    if field == "oracle":
+        judge[field]["project_version"] = "2.0.0"
+    elif field == "rubric":
+        judge[field]["confidence_threshold"] = 0
+    elif field == "effective_scope":
+        judge[field]["context_variant"] += "-other"
+    elif field == "candidates":
+        run = json.loads(raw)
+        run["deterministic_evaluation"]["candidate_matches"][0]["expected_issue_ids"] = ["ISSUE-002"]
+        raw = json.dumps(run).encode()
+        judge["run_sha256"] = hashlib.sha256(raw).hexdigest()
+    elif field == "repeat_count":
+        finding["evaluations"].pop()
+    elif field == "repeat_order":
+        finding["evaluations"].reverse()
+    elif field == "decision":
+        finding["evaluations"][0]["result"]["evidence_score"] = 4
+    else:
+        finding["evidence"]["graph"] = {"status": "available"}
+    with pytest.raises(ValueError):
+        build_report(dict(schema_version=1, slots=[slot]), [defect], [raw], [judge])
+
+
+def test_per_run_q_distribution_and_detection_across_repeats(artifact):
+    defect = _project("defect", ("high",))
+    slots = [_slot(defect, "baseline", repeat) for repeat in range(1, 5)]
+    passed, confirmed, _ = artifact(slots[0], [("ISSUE-001", 3)])
+    missed, unsupported, _ = artifact(slots[1], [(None, 3)])
+    infra, _, _ = artifact(slots[2], [], status="infrastructure_error")
+    group = build_report(dict(schema_version=1, slots=slots), [defect], [passed, missed, infra],
+                         [confirmed, unsupported])["configurations"]["baseline"]
+    assert group["technical"]["status_counts"] == dict(passed=2, failed=0, infrastructure_error=1)
+    assert group["technical"]["artifact_coverage"] == .75
+    assert group["detection_by_issue"]["defect"]["ISSUE-001"] == dict(
+        assessed_runs=2, detected_runs=1, detection_rate=.5)
+    assert group["per_run_q"] == dict(scored_runs=2, mean=.5, median=.5, spread=1)
