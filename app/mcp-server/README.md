@@ -20,7 +20,7 @@
 uv sync --extra test --locked
 ```
 
-Окружение создаётся в `mcp-server/.venv`. Runtime-зависимости описаны в `pyproject.toml`,
+Окружение создаётся в `app/mcp-server/.venv`. Runtime-зависимости описаны в `pyproject.toml`,
 разрешённые версии зафиксированы в `uv.lock`. Используется официальный Python SDK MCP 1.x.
 Проверки не требуют запущенных PostgreSQL, RabbitMQ, Gateway или LLM:
 
@@ -69,7 +69,7 @@ uv run --no-sync piapav-mcp
 {
   "mcpServers": {
     "piapav": {
-      "command": "/absolute/path/backend/mcp-server/.venv/bin/piapav-mcp",
+      "command": "/absolute/path/backend/app/mcp-server/.venv/bin/piapav-mcp",
       "args": ["--transport", "stdio"],
       "env": {
         "PIAPAV_GATEWAY_URL": "http://localhost:8000",
@@ -174,7 +174,7 @@ Gateway не передаются модели. `failed` относится то
 Из корня репозитория:
 
 ```bash
-docker build -t piapav-mcp ./mcp-server
+docker build -t piapav-mcp ./app/mcp-server
 docker run --rm --name piapav-mcp \
   --network <network-of-the-existing-compose-project> \
   -p 127.0.0.1:8001:8001 \
