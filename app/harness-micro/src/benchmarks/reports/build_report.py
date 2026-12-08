@@ -6,7 +6,7 @@ import hashlib
 import json
 import math
 import re
-from collections.abc import Iterable
+from collections.abc import Iterable, Mapping
 from dataclasses import asdict
 from pathlib import Path
 from statistics import median
@@ -16,6 +16,7 @@ from benchmarks.evaluators.judge_client import is_valid_judge_result
 from benchmarks.evaluators.matcher import (FALLBACK_MATCHER_VERSION, LEGACY_MATCHER_VERSION,
                                            MATCHER_VERSION, candidate_matches)
 from benchmarks.experiment_plan import bind_runs
+from benchmarks.evidence import load_evidence_bundle
 from benchmarks.project import ProjectOracle
 from benchmarks.run_store import _validate_run_id
 from benchmarks.saved_judging import EVIDENCE_KINDS, ORACLE_KEYS, RUBRIC_KEYS, SCOPE_KEYS, review_reasons
@@ -43,6 +44,13 @@ def _version(value: object, label: str) -> dict:
     row = _object(value, label)
     if type(row.get("schema_version")) is not int or row["schema_version"] != 1:
         raise ValueError(f"invalid {label} schema_version")
+    return row
+
+
+def _judge_version(value: object) -> dict:
+    row = _object(value, "judge")
+    if type(row.get("schema_version")) is not int or row["schema_version"] not in (1, 2):
+        raise ValueError("invalid judge schema_version")
     return row
 
 
@@ -148,10 +156,12 @@ def _scope(artifact: dict, run: dict) -> dict:
     return scope
 
 
-def _evidence(value, scope: dict, location: str | None) -> dict:
+def _evidence(value, scope: dict, location: str | None, replayed: dict | None = None) -> dict:
     evidence = _object(value, "evidence")
     missing = {"status": "missing", "reason": "not_replayed"}
-    if set(evidence) != set(EVIDENCE_KINDS) or any(evidence[k] != missing for k in ("graph", "metrics")):
+    expected_replay = replayed or {"graph": missing, "metrics": missing}
+    if (set(evidence) != set(EVIDENCE_KINDS) or
+            any(not _same(evidence[k], expected_replay[k]) for k in ("graph", "metrics"))):
         raise ValueError("invalid replay evidence")
     source = _object(evidence["source"], "source evidence")
     if not scope["source_access_configured"]:
@@ -175,7 +185,7 @@ def _evidence(value, scope: dict, location: str | None) -> dict:
 
 
 def _judgments(artifact: dict, run: dict, candidates: list[list[str]],
-                oracle: ProjectOracle) -> tuple[list[dict] | None, list[dict]]:
+                 oracle: ProjectOracle, bundle=None) -> tuple[list[dict] | None, list[dict]]:
     matcher_version = artifact.get("matcher_version", LEGACY_MATCHER_VERSION)
     if type(matcher_version) is not int or matcher_version not in (
             LEGACY_MATCHER_VERSION, FALLBACK_MATCHER_VERSION, MATCHER_VERSION):
@@ -199,7 +209,9 @@ def _judgments(artifact: dict, run: dict, candidates: list[list[str]],
             raise ValueError("invalid finding_index order")
         if item.get("expected_issue_ids") != ids or item.get("status") != "judged":
             raise ValueError("invalid judge finding status or candidates")
-        evidence = _evidence(item.get("evidence"), scope, run["llm_analysis"]["issues"][index]["location"])
+        replayed = bundle.select_for_judging([cards[key] for key in ids]) if bundle is not None else None
+        evidence = _evidence(item.get("evidence"), scope,
+                             run["llm_analysis"]["issues"][index]["location"], replayed)
         evaluations = _array(item.get("evaluations"), "evaluations")
         if len(evaluations) != repeats:
             raise ValueError("invalid evaluation repeat count")
@@ -302,6 +314,7 @@ def build_report(
     judges: Iterable[str | Path | dict] = (),
     *,
     baseline_configuration_id: str = "baseline",
+    manifests: Mapping[str, str | Path] | None = None,
 ) -> dict:
     """Replay run paths or raw bytes, computing the digest from the validated bytes.
 
@@ -349,9 +362,14 @@ def build_report(
     bound = bind_runs(plan, loaded)
     candidates = {key: _candidates(run, oracles[key[0]][0]) for key, run in bound.items()}
 
+    manifests = {} if manifests is None else dict(manifests)
+    if any(not isinstance(key, str) or not isinstance(value, (str, Path))
+           for key, value in manifests.items()):
+        raise ValueError("manifests must map run_id to a manifest path")
+    used_manifests = set()
     judged = {}
     for source in judges:
-        judge = _version(source if isinstance(source, dict) else _decode(Path(source).read_bytes()), "judge")
+        judge = _judge_version(source if isinstance(source, dict) else _decode(Path(source).read_bytes()))
         identity = _run_id(judge)
         if identity in judged or identity not in by_id:
             raise ValueError("duplicate or unbound judge run_id")
@@ -360,7 +378,19 @@ def build_report(
             raise ValueError("judge mode or run-byte hash mismatch")
         if bound[key]["technical_result"]["status"] != "passed":
             raise ValueError("judge supplied for a non-passing run")
-        judged[identity] = _judgments(judge, bound[key], candidates[key], oracles[key[0]][0])
+        bundle = None
+        if judge["schema_version"] == 2:
+            if identity not in manifests:
+                raise ValueError("schema v2 judge requires a bound evidence manifest")
+            bundle = load_evidence_bundle(Path(manifests[identity]), oracles[key[0]][0])
+            used_manifests.add(identity)
+            if not _same(judge.get("evidence_binding"), bundle.binding):
+                raise ValueError("judge evidence binding does not match verified bundle")
+        elif "evidence_binding" in judge:
+            raise ValueError("schema v1 judge cannot contain evidence binding")
+        judged[identity] = _judgments(judge, bound[key], candidates[key], oracles[key[0]][0], bundle)
+    if set(manifests) != used_manifests:
+        raise ValueError("unbound evidence manifest")
 
     groups = {name: [] for name in sorted(configuration_hashes)}
     for key in sorted(slots):

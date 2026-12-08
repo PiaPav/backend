@@ -17,6 +17,7 @@ from benchmarks.config import JudgeConfig
 from benchmarks.evaluators import judge
 from benchmarks.evaluators.judge_client import LLMJudgeClient, is_valid_judge_result
 from benchmarks.evaluators.matcher import LEGACY_MATCHER_VERSION, MATCHER_VERSION, candidate_matches
+from benchmarks.evidence import load_evidence_bundle
 from benchmarks.project import _project_file, _reject_link_like, load_project
 from benchmarks.runners.run_configuration import ResolvedRunConfiguration, validate_effective_configuration
 from benchmarks.stage3_validation import read_stage3_run
@@ -48,9 +49,23 @@ EVIDENCE_KINDS = ("source", "graph", "metrics")
 def review_reasons(decision, cards, evidence):
     reasons = ["unresolved_consensus"] if decision.requires_human_review else []
     relevant = [card for card in cards if decision.matched_issue_id in (None, card.id)]
-    return reasons + [f"required_{kind}_missing" for kind in EVIDENCE_KINDS
-                      if evidence[kind]["status"] == "missing" and
-                      any(getattr(card.required_data, kind) is True for card in relevant)]
+    missing = []
+    for kind in EVIDENCE_KINDS:
+        for card in relevant:
+            if getattr(card.required_data, kind) is not True:
+                continue
+            envelope = evidence[kind]
+            rows = envelope.get("findings") if isinstance(envelope, Mapping) else None
+            if isinstance(rows, list):
+                row = next((item for item in rows if isinstance(item, Mapping)
+                            and item.get("finding_id") == card.id), None)
+                unavailable = row is None or row.get("status") != "available"
+            else:  # Legacy v1 evidence only had a kind-wide status.
+                unavailable = envelope["status"] == "missing"
+            if unavailable:
+                missing.append(f"required_{kind}_missing")
+                break
+    return reasons + missing
 
 
 def _source(root: Path, location: str | None, allowed: bool, references: Sequence[str]) -> dict:
@@ -121,7 +136,7 @@ class _FixtureAdapter:
 
 async def judge_saved_run(
     run_path: Path, project_dir: Path, *, effective: ResolvedRunConfiguration,
-    config: JudgeConfig, evaluator: FixtureEvaluator,
+    config: JudgeConfig, evaluator: FixtureEvaluator, manifest_path: Path | None = None,
 ) -> dict:
     """Build judge_evidence without writes. The evaluator is trusted local fixture code.
 
@@ -135,6 +150,7 @@ async def judge_saved_run(
     if run["technical_result"]["status"] != "passed":
         raise ValueError("only passed runs can be judged")
     oracle = load_project(project_dir)
+    bundle = load_evidence_bundle(manifest_path, oracle) if manifest_path is not None else None
     identity = ORACLE_KEYS
     if any(run[key] != getattr(oracle, key) for key in identity):
         raise ValueError("run and oracle identity do not match")
@@ -175,8 +191,10 @@ async def judge_saved_run(
         selected = [cards[key] for key in ids]
         source = _source(oracle.project_dir / "project", issue.location, source_allowed,
                          [ref for card in selected for ref in card.evidence.nodes])
-        evidence = {"source": source, "graph": {"status": "missing", "reason": "not_replayed"},
-                    "metrics": {"status": "missing", "reason": "not_replayed"}}
+        replayed = (bundle.select_for_judging(selected) if bundle is not None else
+                    {"graph": {"status": "missing", "reason": "not_replayed"},
+                     "metrics": {"status": "missing", "reason": "not_replayed"}})
+        evidence = {"source": source, **replayed}
         judgement = await judge.evaluate_finding(
             finding_index=index, finding=issue.model_dump(mode="json"),
             candidate_expected_cards=[asdict(card) for card in selected],
@@ -189,8 +207,8 @@ async def judge_saved_run(
         if reasons:
             queue.append(dict(finding_index=index, expected_issue_ids=ids, reasons=reasons))
         findings.append(row)
-    return dict(schema_version=1, matcher_version=MATCHER_VERSION,
-                run_id=run["run_id"], run_sha256=_sha(raw), mode="fixture",
+    result = dict(schema_version=2 if bundle is not None else 1, matcher_version=MATCHER_VERSION,
+                 run_id=run["run_id"], run_sha256=_sha(raw), mode="fixture",
                 oracle={key: run[key] for key in identity}, rubric=settings, effective_scope=scope,
                 provenance=dict(source="local_oracle_checkout", graph="not_replayed", metrics="not_replayed",
                                 limitations=["fixture decisions are not calibrated live judgements",
@@ -198,7 +216,11 @@ async def judge_saved_run(
                                              "candidate cards are oracle expectations, not runtime observations",
                                              "bounded source snippets may omit relevant lines",
                                              "source text and free-form evaluator output are not persisted"]),
-                findings=findings, reviewer_queue=queue)
+                 findings=findings, reviewer_queue=queue)
+    if bundle is not None:
+        result["evidence_binding"] = bundle.binding
+        result["provenance"].update(graph="verified_producer_export", metrics="verified_producer_export")
+    return result
 
 
 def write_judge_evidence(output_path: Path, judge_evidence: dict) -> Path:
