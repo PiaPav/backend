@@ -13,6 +13,7 @@ from typing import Any, Literal, Mapping, Protocol, Sequence
 from urllib import error, request
 
 import jsonschema
+from referencing import Registry
 
 from benchmarks.config import JudgeConfig
 
@@ -30,7 +31,7 @@ def judge_result_validator() -> jsonschema.Draft202012Validator:
     schema_path = Path(__file__).resolve().parents[1] / "schemas" / "judge_result.schema.json"
     schema = json.loads(schema_path.read_text(encoding="utf-8"))
     jsonschema.Draft202012Validator.check_schema(schema)
-    return jsonschema.Draft202012Validator(schema)
+    return jsonschema.Draft202012Validator(schema, registry=Registry())
 
 
 def is_valid_judge_result(value: object) -> bool:

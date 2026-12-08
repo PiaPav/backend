@@ -1,0 +1,24 @@
+schema_version: 1
+project_id: complex_function
+project_version: 1.0.0
+description: Checkout preparation with nested decisions and several responsibilities in one function.
+expected_findings:
+  - id: ISSUE-001
+    category: complex_function
+    severity_min: low
+    severity_max: medium
+    locations: [checkout.py]
+    evidence:
+      nodes: []
+      relations: []
+      source:
+        - prepare_checkout nests quantity, availability and discount branches inside the line loop.
+        - The same function validates lines, prices items, decides shipping and builds screen messages.
+    acceptable_meanings:
+      - complex checkout function with nested decisions and mixed responsibilities
+      - сложная функция оформления заказа с вложенными ветвлениями и смешанными обязанностями
+    required_data: {graph: false, metrics: false, source: true}
+    forbidden_claims:
+      - a specific measured cyclomatic complexity score
+      - guaranteed incorrect checkout totals
+additional_findings_policy: require_evidence

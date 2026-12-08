@@ -34,6 +34,7 @@ def _judge_result() -> dict:
 @pytest.mark.parametrize("name", [
     "artifact_manifest.schema.json", "benchmark.schema.json",
     "run_result.schema.json", "judge_result.schema.json", "technical_run.schema.json",
+    "direct_technical_run.schema.json",
 ])
 def test_schema_is_valid_draft_2020_12(name: str) -> None:
     jsonschema.Draft202012Validator.check_schema(_schema(name))
@@ -92,6 +93,34 @@ def test_technical_schema_passed_requires_nonempty_checks() -> None:
                "completed_event": {"event_type": "harness.completed.v1"}, "total_seconds": 0}
     with pytest.raises(jsonschema.ValidationError):
         jsonschema.Draft202012Validator(_schema("technical_run.schema.json")).validate(fixture)
+
+
+def test_direct_schema_rejects_status_payload_contradictions() -> None:
+    fixture = {
+        "schema_version": 1, "run_id": "run-1", "project_id": "project",
+        "configuration_id": "baseline", "configuration_sha256": "a" * 64,
+        "project_fingerprint": "b" * 64,
+        "effective_configuration": {
+            "context": {"graph_profile_id": "canonical.full", "metrics_profile_id": "metrics.full"},
+            "toolset": {"id": "full", "tools": ["GET-CONTENT"]}, "tool_budget": 1,
+            "limits": {"max_iterations": 1, "max_start_context_size": 1,
+                       "max_provider_retries": 0, "timeout_seconds": 1},
+        },
+        "repeat": 1, "status": "passed",
+        "checks": [{"name": "llm_analysis_valid", "passed": True, "details": None}],
+        "error": None, "result_sha256": "c" * 64,
+        "llm_analysis": {"issues": [], "strengths": []}, "total_seconds": 0,
+    }
+    validator = jsonschema.Draft202012Validator(_schema("direct_technical_run.schema.json"))
+    validator.validate(fixture)
+    contradictions = (
+        {**fixture, "status": "failed", "error": {"type": "failure", "message": "failed"},
+         "result_sha256": None, "llm_analysis": None},
+        {**fixture, "checks": [{"name": "llm_analysis_valid", "passed": False, "details": None}]},
+    )
+    for invalid in contradictions:
+        with pytest.raises(jsonschema.ValidationError):
+            validator.validate(invalid)
 
 
 @pytest.mark.parametrize("producer,profile", [

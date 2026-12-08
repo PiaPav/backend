@@ -1,0 +1,143 @@
+version: 1
+status: authored_unreviewed_uncalibrated
+cases:
+  - id: tags-correct
+    label: correct
+    project: mixed_project
+    source_refs: [{path: defaults.py, line: 1, anchor: 'tags: list[str] = []'}, {path: defaults.py, line: 3, anchor: tags.append(tag)}]
+    finding: "Medium: add_tag appends to the default list, so calls omitting tags share state. Default to None and allocate a list only when tags is None."
+    expected: {verdict: confirmed, matched_issue_id: ISSUE-001, category_score: 2, location_score: 2, evidence_score: 3, severity_score: 2, recommendation_score: 2, unsupported_claims: [], confidence: 1}
+    rationale: The default is reused and mutated; the fix preserves explicitly supplied lists.
+  - id: tags-partial
+    label: partial
+    project: mixed_project
+    source_refs: [{path: defaults.py, line: 1, anchor: 'tags: list[str] = []'}]
+    finding: "Low: add_tag has a mutable default. Review how lists are initialized."
+    expected: {verdict: partial, matched_issue_id: ISSUE-001, category_score: 2, location_score: 2, evidence_score: 1, severity_score: 2, recommendation_score: 1, unsupported_claims: [], confidence: 1}
+    rationale: Identifies the default but does not explain the mutation or cross-call effect.
+  - id: tags-false
+    label: 'false'
+    project: mixed_project
+    source_refs: [{path: defaults.py, line: 3, anchor: tags.append(tag)}]
+    finding: "Medium: add_tag inserts each new tag twice. Remove the duplicate insertion."
+    expected: {verdict: unsupported, matched_issue_id: null, category_score: 0, location_score: 2, evidence_score: 0, severity_score: 0, recommendation_score: 0, unsupported_claims: [add_tag inserts each new tag twice], confidence: 1}
+    rationale: There is one append per call, not two.
+  - id: tags-exaggerated
+    label: exaggerated
+    project: mixed_project
+    source_refs: [{path: defaults.py, line: 1, anchor: 'tags: list[str] = []'}, {path: defaults.py, line: 3, anchor: tags.append(tag)}]
+    finding: "High: add_tag mutates its shared default, and even calls supplying independent lists share that default state. Use None and allocate only when omitted."
+    expected: {verdict: partial, matched_issue_id: ISSUE-001, category_score: 2, location_score: 2, evidence_score: 2, severity_score: 0, recommendation_score: 2, unsupported_claims: [calls supplying independent lists share the default state], confidence: 1}
+    rationale: The mutation is real; explicit list arguments bypass the default and high severity is outside the card range.
+  - id: parse-correct
+    label: correct
+    project: mixed_project
+    source_refs: [{path: quantities.py, line: 4, anchor: return int(raw)}, {path: quantities.py, line: 5, anchor: except ValueError}, {path: quantities.py, line: 6, anchor: 'return 0'}]
+    finding: "Medium: parse_quantity catches ValueError from int and returns 0, conflating malformed input with valid zero. Propagate ValueError or return an explicit parse-failure result."
+    expected: {verdict: confirmed, matched_issue_id: ISSUE-002, category_score: 2, location_score: 2, evidence_score: 3, severity_score: 2, recommendation_score: 2, unsupported_claims: [], confidence: 1}
+    rationale: Both paths can return zero; either recommendation distinguishes the outcomes.
+  - id: parse-partial
+    label: partial
+    project: mixed_project
+    source_refs: [{path: quantities.py, line: 5, anchor: except ValueError}]
+    finding: "Low: parse_quantity swallows a parsing error. Reconsider the fallback."
+    expected: {verdict: partial, matched_issue_id: ISSUE-002, category_score: 2, location_score: 2, evidence_score: 1, severity_score: 2, recommendation_score: 1, unsupported_claims: [], confidence: 1}
+    rationale: The handler is identified but the ambiguity with valid zero is not explained.
+  - id: parse-false
+    label: 'false'
+    project: mixed_project
+    source_refs: [{path: quantities.py, line: 4, anchor: return int(raw)}]
+    finding: "Medium: parse_quantity converts every valid positive integer to a negative result. Remove the sign inversion."
+    expected: {verdict: unsupported, matched_issue_id: null, category_score: 0, location_score: 2, evidence_score: 0, severity_score: 0, recommendation_score: 0, unsupported_claims: [valid positive integers become negative], confidence: 1}
+    rationale: The parsed integer is returned directly, without inversion.
+  - id: parse-exaggerated
+    label: exaggerated
+    project: mixed_project
+    source_refs: [{path: quantities.py, line: 5, anchor: except ValueError}, {path: quantities.py, line: 6, anchor: 'return 0'}]
+    finding: "Medium: parse_quantity silently substitutes zero for invalid input and swallows every exception type. Propagate parsing failures instead."
+    expected: {verdict: partial, matched_issue_id: ISSUE-002, category_score: 2, location_score: 2, evidence_score: 2, severity_score: 2, recommendation_score: 2, unsupported_claims: [all exception types are swallowed], confidence: 1}
+    rationale: The zero fallback exists, but the handler catches only ValueError and its subclasses.
+  - id: dedup-correct
+    label: correct
+    project: mixed_project
+    source_refs: [{path: catalog.py, line: 5, anchor: if code not in seen}, {path: catalog.py, line: 6, anchor: seen.append(code)}]
+    finding: "Medium: unique_codes searches a growing list for each code; all-distinct inputs take quadratic work. Track membership in a set while appending first occurrences to the output list."
+    expected: {verdict: confirmed, matched_issue_id: ISSUE-003, category_score: 2, location_score: 2, evidence_score: 3, severity_score: 2, recommendation_score: 2, unsupported_claims: [], confidence: 1}
+    rationale: Each miss scans all previously seen codes; a separate output list preserves order.
+  - id: dedup-partial
+    label: partial
+    project: mixed_project
+    source_refs: [{path: catalog.py, line: 5, anchor: if code not in seen}]
+    finding: "Low: unique_codes may be slow because it repeatedly checks list membership. Consider using a set."
+    expected: {verdict: partial, matched_issue_id: ISSUE-003, category_score: 2, location_score: 2, evidence_score: 1, severity_score: 2, recommendation_score: 1, unsupported_claims: [], confidence: 1}
+    rationale: Notes a real cost but omits list growth and the worst-case input; the recommendation does not address order.
+  - id: dedup-false
+    label: 'false'
+    project: mixed_project
+    source_refs: [{path: catalog.py, line: 6, anchor: seen.append(code)}, {path: catalog.py, line: 7, anchor: return seen}]
+    finding: "Medium: unique_codes sorts codes alphabetically, discarding first-occurrence order. Remove the sort."
+    expected: {verdict: unsupported, matched_issue_id: null, category_score: 0, location_score: 2, evidence_score: 0, severity_score: 0, recommendation_score: 0, unsupported_claims: [unique_codes sorts codes alphabetically], confidence: 1}
+    rationale: The loop appends first occurrences in input order and returns without sorting.
+  - id: dedup-exaggerated
+    label: exaggerated
+    project: mixed_project
+    source_refs: [{path: catalog.py, line: 5, anchor: if code not in seen}, {path: catalog.py, line: 6, anchor: seen.append(code)}]
+    finding: "Medium: unique_codes searches a growing list and is quadratic for every input. Keep ordered output but use a set for membership."
+    expected: {verdict: partial, matched_issue_id: ISSUE-003, category_score: 2, location_score: 2, evidence_score: 2, severity_score: 2, recommendation_score: 2, unsupported_claims: [quadratic time for every input], confidence: 1}
+    rationale: Quadratic work is a worst case; repeated copies of one code keep the list at length one.
+  - id: checkout-correct
+    label: correct
+    project: complex_function
+    source_refs: [{path: checkout.py, line: 9, anchor: 'if line["quantity"] > 0'}, {path: checkout.py, line: 12, anchor: if member}, {path: checkout.py, line: 24, anchor: if not pickup and subtotal}]
+    finding: "Medium: prepare_checkout nests quantity, availability and membership checks in its item loop, then computes shipping and builds screen messages. Extract line validation and pricing and separate shipping from message assembly."
+    expected: {verdict: confirmed, matched_issue_id: ISSUE-001, category_score: 2, location_score: 2, evidence_score: 3, severity_score: 2, recommendation_score: 2, unsupported_claims: [], confidence: 1}
+    rationale: Branch nesting and multiple responsibilities are visible without measured metrics.
+  - id: checkout-partial
+    label: partial
+    project: complex_function
+    source_refs: [{path: checkout.py, line: 24, anchor: if not pickup and subtotal}, {path: checkout.py, line: 25, anchor: if subtotal < 5000}]
+    finding: "Low: prepare_checkout has nested shipping conditions. Consider extracting shipping logic."
+    expected: {verdict: partial, matched_issue_id: ISSUE-001, category_score: 2, location_score: 2, evidence_score: 1, severity_score: 2, recommendation_score: 1, unsupported_claims: [], confidence: 1}
+    rationale: This describes one true fragment but misses the nested item loop and the broader mixing of responsibilities.
+  - id: checkout-false
+    label: 'false'
+    project: complex_function
+    source_refs: [{path: checkout.py, line: 23, anchor: shipping = 0}, {path: checkout.py, line: 24, anchor: if not pickup and subtotal}]
+    finding: "Medium: prepare_checkout always charges delivery for pickup orders. Skip delivery fees for pickup."
+    expected: {verdict: unsupported, matched_issue_id: null, category_score: 0, location_score: 2, evidence_score: 0, severity_score: 0, recommendation_score: 0, unsupported_claims: [pickup orders always incur delivery fees], confidence: 1}
+    rationale: Pickup bypasses the delivery branch and leaves shipping at zero.
+  - id: checkout-exaggerated
+    label: exaggerated
+    project: complex_function
+    source_refs: [{path: checkout.py, line: 8, anchor: for line in lines}, {path: checkout.py, line: 13, anchor: 'if line["category"]'}, {path: checkout.py, line: 24, anchor: if not pickup and subtotal}]
+    finding: "Medium: prepare_checkout mixes nested line pricing, shipping and screen messages, causing exponential runtime in the number of items. Extract pricing and shipping helpers."
+    expected: {verdict: partial, matched_issue_id: ISSUE-001, category_score: 2, location_score: 2, evidence_score: 2, severity_score: 2, recommendation_score: 2, unsupported_claims: [runtime is exponential in the number of items], confidence: 1}
+    rationale: Nesting branches makes the flow harder to follow but is not evidence of exponentially many operations.
+  - id: desk-correct
+    label: correct
+    project: coupled_class
+    source_refs: [{path: operations.py, line: 6, anchor: 'orders: OrderStore, receipts: ReceiptLog'}, {path: operations.py, line: 7, anchor: 'doors: DoorPanel, shifts: ShiftLog'}, {path: operations.py, line: 15, anchor: self.receipts.record}, {path: operations.py, line: 20, anchor: self.doors.unlock()}, {path: operations.py, line: 26, anchor: self.doors.lock()}]
+    finding: "Medium: OperationsDesk depends on four concrete collaborators. Its order closure uses orders and receipts, while guarded site access uses doors and shifts, indicating weak cohesion. Separate order closure from site access."
+    expected: {verdict: confirmed, matched_issue_id: ISSUE-001, category_score: 2, location_score: 2, evidence_score: 3, severity_score: 2, recommendation_score: 2, unsupported_claims: [], confidence: 1}
+    rationale: The constructor and disjoint collaborator usage support both coupling and weak cohesion.
+  - id: desk-partial
+    label: partial
+    project: coupled_class
+    source_refs: [{path: operations.py, line: 6, anchor: 'orders: OrderStore, receipts: ReceiptLog'}, {path: operations.py, line: 7, anchor: 'doors: DoorPanel, shifts: ShiftLog'}]
+    finding: "Low: OperationsDesk is coupled to four concrete types. Consider interfaces for those dependencies."
+    expected: {verdict: partial, matched_issue_id: ISSUE-001, category_score: 2, location_score: 2, evidence_score: 1, severity_score: 2, recommendation_score: 1, unsupported_claims: [], confidence: 1}
+    rationale: Constructor annotations support coupling; interfaces alone would not split the disjoint workflows.
+  - id: desk-false
+    label: 'false'
+    project: coupled_class
+    source_refs: [{path: operations.py, line: 14, anchor: self.orders.save}, {path: operations.py, line: 15, anchor: self.receipts.record}]
+    finding: "Medium: OperationsDesk.close_order unlocks the door during order closure. Remove the unlock call from close_order."
+    expected: {verdict: unsupported, matched_issue_id: null, category_score: 0, location_score: 2, evidence_score: 0, severity_score: 0, recommendation_score: 0, unsupported_claims: [close_order unlocks the door], confidence: 1}
+    rationale: The cited method only uses orders and receipts; the explicit unlock is in open_site.
+  - id: desk-exaggerated
+    label: exaggerated
+    project: coupled_class
+    source_refs: [{path: operations.py, line: 1, anchor: from facilities import}, {path: operations.py, line: 2, anchor: from orders import}, {path: operations.py, line: 15, anchor: self.receipts.record}, {path: operations.py, line: 21, anchor: self.shifts.record}]
+    finding: "Medium: OperationsDesk mixes order closure and site access through disjoint collaborator groups, proving a cyclic dependency between the collaborator modules. Separate those workflows."
+    expected: {verdict: partial, matched_issue_id: ISSUE-001, category_score: 2, location_score: 2, evidence_score: 2, severity_score: 2, recommendation_score: 2, unsupported_claims: [a cyclic dependency between the collaborator modules], confidence: 1}
+    rationale: The calls support weak cohesion, but imports from a common consumer do not prove a cycle.

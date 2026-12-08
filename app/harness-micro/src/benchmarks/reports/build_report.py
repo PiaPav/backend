@@ -1,0 +1,435 @@
+"""Offline replay of a v1 experiment plan and its saved benchmark artifacts."""
+
+from __future__ import annotations
+
+import hashlib
+import json
+import math
+import re
+from collections.abc import Iterable
+from dataclasses import asdict
+from pathlib import Path
+from statistics import median
+
+from benchmarks.evaluators.judge import consensus
+from benchmarks.evaluators.judge_client import is_valid_judge_result
+from benchmarks.evaluators.matcher import candidate_matches
+from benchmarks.experiment_plan import bind_runs
+from benchmarks.project import ProjectOracle
+from benchmarks.run_store import _validate_run_id
+from benchmarks.saved_judging import EVIDENCE_KINDS, ORACLE_KEYS, RUBRIC_KEYS, SCOPE_KEYS, review_reasons
+from benchmarks.stage3_validation import read_stage3_run
+from response_models.models import LLMAnalysis
+
+
+_SEVERITY = {"critical": 4, "high": 3, "medium": 2, "low": 1}
+_SCORES = dict(category_score=2, location_score=2, evidence_score=3,
+               severity_score=2, recommendation_score=2)
+_TOKENS = ("prompt_tokens", "completion_tokens", "total_tokens",
+           "prompt_cache_hit_tokens", "prompt_cache_miss_tokens")
+_Q = dict(recall=.45, precision=.25, evidence_score=.15,
+          location_score=.10, recommendation_score=.05)
+_STATUSES = ("passed", "failed", "infrastructure_error")
+
+
+def _object(value: object, label: str) -> dict:
+    if not isinstance(value, dict):
+        raise ValueError(f"{label} must be an object")
+    return value
+
+
+def _version(value: object, label: str) -> dict:
+    row = _object(value, label)
+    if type(row.get("schema_version")) is not int or row["schema_version"] != 1:
+        raise ValueError(f"invalid {label} schema_version")
+    return row
+
+
+def _unique_pairs(pairs: list[tuple[str, object]]) -> dict:
+    result = {}
+    for key, value in pairs:
+        if key in result:
+            raise ValueError(f"duplicate JSON key: {key}")
+        result[key] = value
+    return result
+
+
+def _bad_constant(value: str) -> None:
+    raise ValueError(f"invalid JSON constant: {value}")
+
+
+def _decode(raw: bytes) -> dict:
+    return _object(json.loads(raw, object_pairs_hook=_unique_pairs,
+                              parse_constant=_bad_constant), "artifact")
+
+
+def _pattern(value: object, pattern: str, label: str) -> str:
+    if not isinstance(value, str) or re.fullmatch(pattern, value) is None:
+        raise ValueError(f"invalid {label}")
+    return value
+
+
+def _sha(value: object) -> str:
+    return _pattern(value, r"[0-9a-f]{64}", "SHA-256")
+
+
+def _run_id(row: dict) -> str:
+    value = row.get("run_id")
+    if not isinstance(value, str) or value != value.strip():
+        raise ValueError("invalid run_id")
+    _validate_run_id(value)
+    return value
+
+
+def _slot(row: dict) -> tuple[str, str, int]:
+    project = _pattern(row.get("project_id"), r"[a-z][a-z0-9_]*", "project_id")
+    configuration = _pattern(row.get("configuration_id"), r"[A-Za-z0-9][A-Za-z0-9_.-]*",
+                             "configuration_id")
+    repeat = row.get("repeat")
+    if type(repeat) is not int or repeat < 1:
+        raise ValueError("invalid repeat")
+    _sha(row.get("project_sha256"))
+    _sha(row.get("configuration_sha256"))
+    return project, configuration, repeat
+
+
+def _array(value: object, label: str) -> list:
+    if not isinstance(value, list):
+        raise ValueError(f"{label} must be an array")
+    return value
+
+
+def _candidates(run: dict, oracle: ProjectOracle) -> list[list[str]]:
+    if run["technical_result"]["status"] != "passed":
+        return []
+    count = len(run["llm_analysis"]["issues"])
+    evaluation = run["deterministic_evaluation"]
+    rows = evaluation["candidate_matches"]
+    if (not _same(rows, candidate_matches(LLMAnalysis.model_validate(run["llm_analysis"]), oracle))
+            or any(row["finding_index"] is not None and row["finding_index"] >= count
+                   for row in evaluation["violations"])):
+        raise ValueError("invalid run candidate indices or IDs")
+    return [row["expected_issue_ids"] for row in rows]
+
+
+def _number(value: object, maximum: float) -> bool:
+    return type(value) in (int, float) and 0 <= value <= maximum and math.isfinite(value)
+
+
+def _same(actual, expected) -> bool:
+    # Unlike Python equality, JSON distinguishes booleans from numbers.
+    return json.dumps(actual, sort_keys=True, allow_nan=False) == json.dumps(expected, sort_keys=True, allow_nan=False)
+
+
+def _scope(artifact: dict, run: dict) -> dict:
+    if not _same(artifact.get("oracle"), {key: run[key] for key in ORACLE_KEYS}):
+        raise ValueError("judge oracle does not match run")
+    rubric = _object(artifact.get("rubric"), "rubric")
+    expected = {key: run["judge_config"][key] for key in RUBRIC_KEYS}
+    threshold = rubric.get("confidence_threshold")
+    if (not _number(threshold, 1) or threshold != expected["confidence_threshold"]
+            or not _same(dict(rubric, confidence_threshold=threshold),
+                         dict(expected, confidence_threshold=threshold))):
+        raise ValueError("judge rubric does not match run")
+    scope = _object(artifact.get("effective_scope"), "effective_scope")
+    if (set(scope) != {*SCOPE_KEYS, "tools", "source_access_configured", "graph_profile_id", "metrics_profile_id"}
+            or not _same({key: scope[key] for key in SCOPE_KEYS}, {key: run[key] for key in SCOPE_KEYS})):
+        raise ValueError("judge effective_scope does not match run")
+    tools = _array(scope["tools"], "tools")
+    # Stage 3 stores the scope IDs and configuration fingerprint, not the profile
+    # contents or expanded tool list. Check the latter for self-consistency only.
+    if (any(not isinstance(tool, str) or not tool for tool in tools) or len(set(tools)) != len(tools)
+            or any(not isinstance(scope[key], str) or not scope[key] for key in ("graph_profile_id", "metrics_profile_id"))
+            or scope["source_access_configured"] is not (run["tool_budget"] > 0 and
+                                                        bool({"GET-CONTENT", "GET-CODE-RANGE"}.intersection(tools)))):
+        raise ValueError("invalid judge effective_scope")
+    return scope
+
+
+def _evidence(value, scope: dict, location: str | None) -> dict:
+    evidence = _object(value, "evidence")
+    missing = {"status": "missing", "reason": "not_replayed"}
+    if set(evidence) != set(EVIDENCE_KINDS) or any(evidence[k] != missing for k in ("graph", "metrics")):
+        raise ValueError("invalid replay evidence")
+    source = _object(evidence["source"], "source evidence")
+    if not scope["source_access_configured"]:
+        valid = source == {"status": "missing", "reason": "outside_effective_scope"}
+    elif location is None:
+        valid = source == {"status": "missing", "reason": "no_exact_location"}
+    elif source.get("status") == "missing":
+        valid = set(source) == {"status", "reason"} and source["reason"] in (
+            "source_file_limit", "source_unavailable", "empty_source", "no_snippet_anchor", "snippet_character_limit")
+    else:
+        start, end = source.get("start_line"), source.get("end_line")
+        valid = (set(source) == {"status", "path", "start_line", "end_line", "file_sha256", "snippet_sha256"}
+                 and source["status"] == "available" and source["path"] == location
+                 and type(start) is int and type(end) is int and 1 <= start <= end < start + 16)
+        if valid:
+            _sha(source["file_sha256"])
+            _sha(source["snippet_sha256"])
+    if not valid:
+        raise ValueError("invalid source evidence")
+    return evidence
+
+
+def _judgments(artifact: dict, run: dict, candidates: list[list[str]],
+               oracle: ProjectOracle) -> tuple[list[dict] | None, list[dict]]:
+    scope = _scope(artifact, run)
+    settings = run["judge_config"]
+    repeats = settings["evaluations_per_finding"]
+    if type(repeats) is not int:
+        raise ValueError("invalid evaluation repeat setting")
+    cards = {card.id: card for card in oracle.expected_findings}
+    findings = _array(artifact.get("findings"), "judge findings")
+    if len(findings) != len(candidates):
+        raise ValueError("invalid finding_index coverage")
+    rows, queue = [], []
+    for index, (item, ids) in enumerate(zip(findings, candidates)):
+        item = _object(item, "judge finding")
+        if type(item.get("finding_index")) is not int or item["finding_index"] != index:
+            raise ValueError("invalid finding_index order")
+        if item.get("expected_issue_ids") != ids or item.get("status") != "judged":
+            raise ValueError("invalid judge finding status or candidates")
+        evidence = _evidence(item.get("evidence"), scope, run["llm_analysis"]["issues"][index]["location"])
+        evaluations = _array(item.get("evaluations"), "evaluations")
+        if len(evaluations) != repeats:
+            raise ValueError("invalid evaluation repeat count")
+        votes = []
+        for repeat, evaluation in enumerate(evaluations, 1):
+            evaluation = _object(evaluation, "evaluation")
+            if not _same([evaluation.get("finding_index"), evaluation.get("evaluation_repeat")], [index, repeat]):
+                raise ValueError("invalid evaluation repeat order or finding_index")
+            base = {"finding_index", "evaluation_repeat", "status", "result"}
+            result = evaluation.get("result")
+            if evaluation.get("status") == "completed":
+                claims = evaluation.get("unsupported_claim_count")
+                if (set(evaluation) != base | {"unsupported_claim_count"} or not is_valid_judge_result(result)
+                        or result["unsupported_claims"] != [] or type(claims) is not int or claims < 0
+                        or not _number(result["confidence"], 1)
+                        or (result["matched_issue_id"] is not None and result["matched_issue_id"] not in ids)):
+                    raise ValueError("invalid completed evaluation")
+                votes.append(claims > 0)
+            elif (set(evaluation) != base | {"reason"} or evaluation.get("status") != "judge_error"
+                  or result is not None or evaluation["reason"] not in ("fixture_evaluation_failed", "invalid_fixture_decision")):
+                raise ValueError("invalid evaluation error envelope")
+        decision = consensus(evaluations, settings["confidence_threshold"], repeats)
+        if not _same(item.get("consensus"), asdict(decision)):
+            raise ValueError("saved consensus does not match evaluations")
+        reasons = review_reasons(decision, [cards[key] for key in ids], evidence)
+        if reasons:
+            queue.append(dict(finding_index=index, expected_issue_ids=ids, reasons=reasons))
+        rows.append(dict(asdict(decision), unsupported_proxy=(decision.verdict == "unsupported"
+                                                              or 2 * sum(votes) > len(votes))))
+    if not _same(artifact.get("reviewer_queue"), queue):
+        raise ValueError("reviewer_queue does not match derived review reasons")
+    return (None if queue else rows), queue
+
+
+def _ratio(numerator: int | float, denominator: int):
+    return numerator / denominator if denominator else None
+
+
+def _hits(rows: list[dict]) -> set[str]:
+    return {row["matched_issue_id"] for row in rows if row["verdict"] == "confirmed"}
+
+
+def _quality(cohort: list[tuple[dict, list[dict], bool]]) -> dict:
+    expected = found = clean = clean_fp = 0
+    decisions = []
+    for weights, rows, is_clean in cohort:
+        hits = _hits(rows)
+        expected += sum(weights.values())
+        found += sum(weights[issue_id] for issue_id in hits)
+        clean += is_clean
+        clean_fp += is_clean and any(row["verdict"] == "unsupported" for row in rows)
+        decisions.extend(rows)
+    count = len(decisions)
+    confirmed_rows = [row for row in decisions if row["verdict"] == "confirmed"]
+    confirmed = len(confirmed_rows)
+    unsupported = sum(row["verdict"] == "unsupported" for row in decisions)
+    # This is an adjudication proxy, not a proven hallucination rate.
+    proxy_count = sum(row["unsupported_proxy"] for row in decisions)
+    recall = _ratio(found, expected)
+    precision = _ratio(confirmed, count)
+    proxy = _ratio(proxy_count, count)
+    fp_rate = _ratio(clean_fp, clean)
+    scores = {name: _ratio(math.fsum(row[name] for row in confirmed_rows), count * maximum)
+              for name, maximum in _SCORES.items()}
+    components = {"recall": recall, "precision": precision,
+                  **{field: scores[field] for field in _Q if field in scores}}
+    q = None if None in components.values() else math.fsum(
+        weight * components[name] for name, weight in _Q.items())
+    return dict(recall=recall, precision=precision, unsupported_proxy=proxy, clean_fp_rate=fp_rate,
+                scores=scores, components=components, q=q,
+                counts=dict(expected_weight=expected, confirmed_weight=found, findings=count,
+                             confirmed_findings=confirmed, unsupported_findings=unsupported,
+                             unsupported_proxy_findings=proxy_count,
+                            clean_runs=clean, clean_fp_runs=clean_fp))
+
+
+def _usage(observed: list[dict]) -> dict:
+    usage = [_object(run.get("usage", {}), "usage") for run in observed]
+    tokens = {}
+    for field in _TOKENS:
+        values = [row[field] for row in usage if row.get(field) is not None]
+        if any(type(value) is not int or value < 0 for value in values):
+            raise ValueError(f"invalid usage {field}")
+        tokens[field] = dict(observed_runs=len(values), observed_total=sum(values) if values else None)
+    costs = [row.get("cost") for row in usage]
+    currencies = [row.get("currency") for row in usage]
+    if any(value is not None and not _number(value, math.inf) for value in costs):
+        raise ValueError("invalid usage cost")
+    currency = currencies[0] if currencies else None
+    known = (bool(costs) and None not in costs and isinstance(currency, str) and bool(currency.strip())
+             and all(value == currency for value in currencies))
+    return dict(tokens=tokens, cost=math.fsum(costs) if known else None,
+                currency=currency if known else None)
+
+
+def build_report(
+    plan: dict,
+    projects: Iterable[ProjectOracle],
+    runs: Iterable[str | Path | bytes],
+    judges: Iterable[str | Path | dict] = (),
+    *,
+    baseline_configuration_id: str = "baseline",
+) -> dict:
+    """Replay run paths or raw bytes, computing the digest from the validated bytes.
+
+    Matching uses the plan's (project_id, configuration_id, repeat) key and all
+    fingerprints. Missing artifacts are coverage gaps; mismatched ones are errors.
+    Pooled quality and issue detection use fully assessed runs only. Per-run Q
+    summarizes defined scores only; its spread is max minus min.
+    This fixture-only API never chooses or recommends a configuration.
+    """
+    slots, oracles, configuration_hashes = {}, {}, {}
+    for project in projects:
+        if project.project_id in oracles:
+            raise ValueError("duplicate project oracle")
+        weights = {}
+        for issue in project.expected_findings:
+            _pattern(issue.id, r"ISSUE-[0-9]{3,}", "expected issue ID")
+            if issue.id in weights or issue.severity_max not in _SEVERITY:
+                raise ValueError("duplicate issue ID or invalid severity_max")
+            weights[issue.id] = _SEVERITY[issue.severity_max]
+        oracles[project.project_id] = (project, weights)
+    for row in _array(_version(plan, "plan").get("slots"), "slots"):
+        row = _object(row, "slot")
+        key = _slot(row)
+        oracle = oracles.get(key[0])
+        if (oracle is None or oracle[0].project_version != row.get("project_version")
+                or oracle[0].project_sha256 != row["project_sha256"]):
+            raise ValueError("slot does not match project oracle")
+        sha = row["configuration_sha256"]
+        if key in slots or configuration_hashes.setdefault(key[1], sha) != sha:
+            raise ValueError("duplicate slot or inconsistent configuration fingerprint")
+        slots[key] = row
+
+    loaded, by_id = [], {}
+    for source in runs:
+        if not isinstance(source, (str, Path, bytes)):
+            raise ValueError("expected a run path or raw bytes")
+        raw = source if isinstance(source, bytes) else Path(source).read_bytes()
+        run, digest = read_stage3_run(raw), hashlib.sha256(raw).hexdigest()
+        key = _slot(_version(run, "run"))
+        identity = _run_id(run)
+        if identity in by_id:
+            raise ValueError("duplicate run_id")
+        loaded.append(run)
+        by_id[identity] = (key, digest)
+    bound = bind_runs(plan, loaded)
+    candidates = {key: _candidates(run, oracles[key[0]][0]) for key, run in bound.items()}
+
+    judged = {}
+    for source in judges:
+        judge = _version(source if isinstance(source, dict) else _decode(Path(source).read_bytes()), "judge")
+        identity = _run_id(judge)
+        if identity in judged or identity not in by_id:
+            raise ValueError("duplicate or unbound judge run_id")
+        key, digest = by_id[identity]
+        if judge.get("mode") != "fixture" or _sha(judge.get("run_sha256")) != digest:
+            raise ValueError("judge mode or run-byte hash mismatch")
+        if bound[key]["technical_result"]["status"] != "passed":
+            raise ValueError("judge supplied for a non-passing run")
+        judged[identity] = _judgments(judge, bound[key], candidates[key], oracles[key[0]][0])
+
+    groups = {name: [] for name in sorted(configuration_hashes)}
+    for key in sorted(slots):
+        groups[key[1]].append(key)
+    configurations = {}
+    for name, keys in groups.items():
+        observed, cohort, coverage = [], [], []
+        status_counts = dict.fromkeys(_STATUSES, 0)
+        judge_artifacts = 0
+        run_scores = []
+        detection = {project_id: {issue: dict(assessed_runs=0, detected_runs=0)
+                                  for issue in oracles[project_id][1]}
+                     for project_id in sorted({key[0] for key in keys})}
+        for key in keys:
+            run = bound.get(key)
+            status, state, identity, digest = None, "missing_run", None, None
+            run_q, queue = None, []
+            if run is not None:
+                observed.append(run)
+                identity = run["run_id"]
+                _, digest = by_id[identity]
+                status = run["technical_result"]["status"]
+                status_counts[status] += 1
+                state = "technical_nonpass"
+                if status == "passed":
+                    judge_artifacts += identity in judged
+                    rows, queue = judged.get(identity, ([] if not candidates[key] else None, []))
+                    state = "missing_judge" if identity not in judged else "incomplete_judge"
+                    if rows is not None:
+                        observation = (oracles[key[0]][1], rows, key[0] == "clean_project")
+                        cohort.append(observation)
+                        state = "assessed"
+                        hits = _hits(rows)
+                        for issue, counts in detection[key[0]].items():
+                            counts["assessed_runs"] += 1
+                            counts["detected_runs"] += issue in hits
+                        run_q = _quality([observation])["q"]
+                        if run_q is not None:
+                            run_scores.append(run_q)
+            coverage.append(dict(project_id=key[0], repeat=key[2], run_id=identity,
+                                 run_sha256=digest, technical_status=status, quality_status=state,
+                                 q=run_q, reviewer_queue=queue))
+        for issues in detection.values():
+            for counts in issues.values():
+                counts["detection_rate"] = _ratio(counts["detected_runs"], counts["assessed_runs"])
+        passed = status_counts["passed"]
+        configurations[name] = dict(
+            configuration_sha256=configuration_hashes[name], slots=coverage,
+            technical=dict(planned=len(keys), observed=len(observed), passed=passed,
+                           status_counts=status_counts, missing=len(keys) - len(observed),
+                           artifact_coverage=_ratio(len(observed), len(keys)),
+                           success_rate=_ratio(passed, len(observed))),
+            adjudication=dict(eligible=passed, judge_artifacts=judge_artifacts, assessed=len(cohort),
+                              coverage=_ratio(len(cohort), passed)),
+            quality=_quality(cohort), analyzer_usage=_usage(observed),
+            detection_by_issue=detection,
+            per_run_q=dict(scored_runs=len(run_scores), mean=_ratio(math.fsum(run_scores), len(run_scores)),
+                           median=median(run_scores) if run_scores else None,
+                           spread=max(run_scores) - min(run_scores) if run_scores else None),
+        )
+
+    baseline = configurations.get(baseline_configuration_id)
+    deltas = {}
+    if baseline is not None:
+        for name, group in configurations.items():
+            if name == baseline_configuration_id:
+                continue
+            metrics = {}
+            for field in ("recall", "precision", "unsupported_proxy", "clean_fp_rate", "q"):
+                value, reference = group["quality"][field], baseline["quality"][field]
+                metrics[field] = None if value is None or reference is None else value - reference
+            deltas[name] = metrics
+    return dict(schema_version=1, mode="fixture", configurations=configurations,
+                baseline_configuration_id=baseline_configuration_id,
+                baseline_delta_method="descriptive_unmatched_cohorts", baseline_deltas=deltas,
+                quality_weights=dict(_Q), selection=None, recommendation=None)
+
+
+def render_json(report: dict) -> str:
+    """Return a stable JSON report, suitable for UTF-8 persistence by the caller."""
+    return json.dumps(report, ensure_ascii=False, sort_keys=True, indent=2, allow_nan=False) + "\n"

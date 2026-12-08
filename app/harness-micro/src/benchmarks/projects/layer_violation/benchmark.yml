@@ -1,0 +1,24 @@
+schema_version: 1
+project_id: layer_violation
+project_version: 1.0.0
+description: Receipt output with one forbidden cross-layer import.
+expected_findings:
+  - id: ISSUE-001
+    category: layer_violation
+    severity_min: low
+    severity_max: medium
+    locations: [infrastructure.py, application.py]
+    evidence:
+      nodes: [infrastructure, application]
+      relations: [imports]
+      source:
+        - The infrastructure module docstring prohibits importing application.
+        - infrastructure.py imports receipt_line from application and uses it in write_receipt.
+    acceptable_meanings:
+      - forbidden import from infrastructure into application
+      - запрещённый импорт из слоя инфраструктуры в слой приложения
+    required_data: {graph: true, metrics: false, source: true}
+    forbidden_claims:
+      - application imports infrastructure
+      - a circular import between the two layers
+additional_findings_policy: require_evidence

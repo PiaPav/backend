@@ -5,11 +5,15 @@ from __future__ import annotations
 import json
 import os
 import stat
+import sys
+import uuid
 from pathlib import Path, PurePosixPath, PureWindowsPath
 
 import jsonschema
 
 from benchmarks.runners.technical_run import TechnicalRunEnvelope
+from benchmarks.runners.direct_run import DirectTechnicalEnvelope
+from benchmarks.run_result import checked_telemetry, encode_run_result
 
 
 _WINDOWS_FORBIDDEN = frozenset('<>:"/\\|?*')
@@ -76,6 +80,27 @@ def _safe_cleanup(target: Path, output: Path, root: Path) -> None:
         pass
 
 
+def _rename_directory_no_replace(source: Path, target: Path) -> None:
+    """Atomically publish a directory while refusing an existing destination."""
+    if sys.platform == "linux":
+        import ctypes
+
+        library = ctypes.CDLL(None, use_errno=True)
+        renameat2 = getattr(library, "renameat2", None)
+        if renameat2 is None:
+            raise OSError("atomic no-replace directory publication is unavailable")
+        result = renameat2(-100, os.fsencode(source), -100, os.fsencode(target), 1)
+        if result != 0:
+            error = ctypes.get_errno()
+            if error == 17:
+                raise FileExistsError("direct technical run already exists")
+            raise OSError(error, os.strerror(error), str(target))
+        return
+    if target.exists() or target.is_symlink():
+        raise FileExistsError("direct technical run already exists")
+    source.rename(target)
+
+
 def save_technical_run(envelope: TechnicalRunEnvelope, runs_root: Path) -> Path:
     """Validate and exclusively create ``<runs_root>/<run_id>/technical_run.json``."""
     if not isinstance(envelope, TechnicalRunEnvelope):
@@ -127,4 +152,71 @@ def save_technical_run(envelope: TechnicalRunEnvelope, runs_root: Path) -> Path:
         raise
 
 
-__all__ = ["save_technical_run"]
+def _direct_run_target(run_id: str, runs_root: Path) -> Path:
+    _validate_run_id(run_id)
+    runs_root = Path(runs_root); _ordinary_directory(runs_root, "runs_root")
+    root = runs_root.resolve(strict=True); target = root / run_id
+    if target.parent != root: raise ValueError("direct run target escaped runs_root")
+    if target.exists() or target.is_symlink(): raise FileExistsError("direct technical run already exists")
+    return target
+
+
+def save_direct_technical_run(envelope: DirectTechnicalEnvelope, runs_root: Path, *,
+                              telemetry: dict | None = None, run_result: dict | None = None) -> Path:
+    """Publish the envelope and supplied sidecars together; return the envelope path."""
+    if not isinstance(envelope, DirectTechnicalEnvelope):
+        raise TypeError("envelope must be a DirectTechnicalEnvelope")
+    target = _direct_run_target(envelope.run_id, runs_root)
+    root = target.parent
+    payload = envelope.to_dict()
+    try:
+        schema = json.loads((Path(__file__).resolve().parent / "schemas" / "direct_technical_run.schema.json").read_text(encoding="utf-8"))
+        jsonschema.Draft202012Validator(schema).validate(payload)
+        encoded = (json.dumps(payload, ensure_ascii=False, sort_keys=True, separators=(",", ":"), allow_nan=False) + "\n").encode()
+    except (OSError, UnicodeError, json.JSONDecodeError, jsonschema.ValidationError) as error:
+        raise ValueError("invalid direct technical run envelope") from error
+    files = {"direct_technical_run.json": encoded}
+    if run_result is not None and telemetry is None:
+        raise ValueError("run result publication requires runtime telemetry")
+    if telemetry is not None:
+        trace = checked_telemetry(telemetry, payload)
+        files["runtime_telemetry.json"] = (json.dumps(trace.model_dump(mode="json"), ensure_ascii=False,
+            sort_keys=True, separators=(",", ":"), allow_nan=False) + "\n").encode()
+        if run_result is not None:
+            files["run_result.json"] = encode_run_result(run_result, payload, trace)
+    temporary = root / f".direct-run.{uuid.uuid4().hex}.tmp"
+    created = False
+    opened = []
+    try:
+        temporary.mkdir(); created = True
+        if not _contained_ordinary(temporary, root, directory=True): raise ValueError("direct run directory escaped runs_root")
+        flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_BINARY", 0)
+        for name, content in files.items():
+            output = temporary / name
+            descriptor = os.open(output, flags, 0o600)
+            opened.append(output)
+            try:
+                with os.fdopen(descriptor, "wb") as stream:
+                    descriptor = -1
+                    stream.write(content)
+            finally:
+                if descriptor >= 0: os.close(descriptor)
+        for output in opened:
+            if (not _contained_ordinary(temporary, root, directory=True)
+                    or not _contained_ordinary(output, temporary.resolve(strict=True), directory=False)):
+                raise ValueError("direct run output escaped runs_root")
+            if output.read_bytes() != files[output.name]:
+                raise ValueError("direct run output verification failed")
+        _rename_directory_no_replace(temporary, target)
+        created = False
+        return target / "direct_technical_run.json"
+    except Exception:
+        if created:
+            for output in opened:
+                _safe_cleanup(temporary, output, root)
+            if not opened:
+                _safe_cleanup(temporary, temporary / "direct_technical_run.json", root)
+        raise
+
+
+__all__ = ["save_direct_technical_run", "save_technical_run"]
