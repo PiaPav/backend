@@ -34,7 +34,8 @@ def test_fixture_sidecar_is_write_once_and_preserves_run_bytes(inputs, tmp_path)
     run_path.write_bytes(raw)
     evaluator = Scripted()
     evidence = _judge(run_path, inputs, evaluator)
-    assert evidence["schema_version"] == 1 and evidence["mode"] == "fixture"
+    assert evidence["schema_version"] == 1 and evidence["matcher_version"] == 2
+    assert evidence["mode"] == "fixture"
     assert evidence["run_sha256"] == hashlib.sha256(raw).hexdigest()
     assert evidence["run_id"] == "stage3"
     judged, unmatched = evidence["findings"]

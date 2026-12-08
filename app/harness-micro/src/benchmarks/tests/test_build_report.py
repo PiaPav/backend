@@ -243,7 +243,7 @@ def test_validates_run_schema_for_path_and_bytes(artifact, tmp_path):
 
 
 @pytest.mark.parametrize("field", ["oracle", "rubric", "effective_scope", "candidates", "repeat_count",
-                                   "repeat_order", "decision", "graph"])
+                                    "repeat_order", "decision", "graph", "matcher_version"])
 def test_rejects_inconsistent_replay_artifacts(artifact, field):
     defect = _project("defect", ("high", "low"))
     slot = _slot(defect, "baseline")
@@ -266,8 +266,10 @@ def test_rejects_inconsistent_replay_artifacts(artifact, field):
         finding["evaluations"].reverse()
     elif field == "decision":
         finding["evaluations"][0]["result"]["evidence_score"] = 4
-    else:
+    elif field == "graph":
         finding["evidence"]["graph"] = {"status": "available"}
+    else:
+        judge["matcher_version"] = 3
     with pytest.raises(ValueError):
         build_report(dict(schema_version=1, slots=[slot]), [defect], [raw], [judge])
 

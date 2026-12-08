@@ -28,6 +28,23 @@ def test_resolves_baseline_complete_effective_configuration() -> None:
     assert validate_effective_configuration(resolved)
 
 
+def test_followup_changes_only_identity_and_runtime_prompt() -> None:
+    config = load_config()
+    baseline = resolve_run_configuration(config, "baseline")
+    followup = resolve_run_configuration(config, "followup-single-location")
+
+    assert baseline.configuration_sha256 == "da3d00c6d81a142ca58dec7e8f5c22a7a6ffb2bf36359481c992c3f55f303d59"
+    assert followup.configuration_id == "followup-single-location"
+    assert followup.configuration_sha256 != baseline.configuration_sha256
+    assert followup.prompt_path.name == "followup-single-location.md"
+    prompt = followup.prompt_path.read_text(encoding="utf-8")
+    assert "ровно одним существующим относительным POSIX-путём" in prompt
+    assert "Все дополнительные пути указывай в `evidence`" in prompt
+    assert followup.context_id == baseline.context_id
+    assert followup.tools == baseline.tools
+    assert followup.limits == baseline.limits
+
+
 @pytest.mark.parametrize("configuration_id,field,expected", [
     ("budget-2", "tool_budget", 2),
     ("budget-4", "tool_budget", 4),

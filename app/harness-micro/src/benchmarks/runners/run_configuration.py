@@ -164,7 +164,8 @@ def _variant(config: BenchmarkConfig, configuration_id: str) -> VariantConfig | 
 def resolve_run_configuration(config: BenchmarkConfig, configuration_id: str) -> ResolvedRunConfiguration:
     """Resolve baseline inheritance and produce a canonical non-secret run specification."""
     baseline = config.baseline
-    variant = _variant(config, configuration_id)
+    followup = config.followups.followups.get(configuration_id)
+    variant = None if followup is not None else _variant(config, configuration_id)
     context_id = baseline.context if variant is None or variant.context is None else variant.context
     toolset_id = baseline.toolset if variant is None or variant.toolset is None else variant.toolset
     context = config.variants.contexts.get(context_id)
@@ -185,7 +186,10 @@ def resolve_run_configuration(config: BenchmarkConfig, configuration_id: str) ->
     tool_budget = (variant.tool_budget if variant is not None else None) or baseline.limits.max_tool_calls
     if tool_budget > baseline.limits.max_tool_calls:
         raise ValueError("run configuration tool budget exceeds the baseline limit")
-    repeats = baseline.repeats if variant is None else variant.repeats
+    repeats = followup.repeats if followup is not None else (baseline.repeats if variant is None else variant.repeats)
+    configuration_version = (followup.configuration_version if followup is not None
+                             else baseline.configuration_version)
+    prompt = followup.prompt if followup is not None else baseline.prompt
     required_graph = _replace_context_profile(
         baseline.required_graph_profiles, baseline_context.graph_profile, context.graph_profile)
     required_metrics = _replace_context_profile(
@@ -194,7 +198,7 @@ def resolve_run_configuration(config: BenchmarkConfig, configuration_id: str) ->
     payload: dict[str, object] = {
         "configuration": {
             "id": configuration_id, "baseline_id": baseline.configuration_id,
-            "schema_version": baseline.schema_version, "version": baseline.configuration_version,
+            "schema_version": baseline.schema_version, "version": configuration_version,
             "variants_schema_version": config.variants.schema_version,
             "variants_version": config.variants.variants_version,
             "models_schema_version": config.models.schema_version,
@@ -203,7 +207,7 @@ def resolve_run_configuration(config: BenchmarkConfig, configuration_id: str) ->
         "repeats": repeats,
         "analyzer": {"id": baseline.model, "model": model.model,
                      "provider": {"url": model.url, "api_key_env": model.api_key_env, "pricing": model.pricing}},
-        "prompt": {"version": baseline.prompt.version, "sha256": baseline.prompt.sha256},
+        "prompt": {"version": prompt.version, "sha256": prompt.sha256},
         "context": {"id": context_id, "graph_profile_id": context.graph_profile,
                     "metrics_profile_id": context.metrics_profile},
         "toolset": {"id": toolset_id, "tools": list(tools)},
@@ -222,10 +226,10 @@ def resolve_run_configuration(config: BenchmarkConfig, configuration_id: str) ->
     canonical = json.dumps(payload, ensure_ascii=False, sort_keys=True, separators=(",", ":")).encode("utf-8")
     digest = hashlib.sha256(canonical).hexdigest()
     return ResolvedRunConfiguration(
-        configuration_id, baseline.configuration_id, baseline.schema_version, baseline.configuration_version,
+        configuration_id, baseline.configuration_id, baseline.schema_version, configuration_version,
         config.variants.schema_version, config.variants.variants_version, config.models.schema_version,
         config.models.models_version, repeats, baseline.model, model.model, model.url, model.api_key_env,
-        baseline.prompt.path, baseline.prompt.version, baseline.prompt.sha256, context_id,
+        prompt.path, prompt.version, prompt.sha256, context_id,
         context.graph_profile, context.metrics_profile, toolset_id, tuple(tools), tool_budget, baseline.limits,
         baseline.temperature, baseline.temperature_status, required_graph, required_metrics,
         _freeze_mapping(payload), digest,

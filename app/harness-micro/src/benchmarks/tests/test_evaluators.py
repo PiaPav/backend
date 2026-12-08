@@ -1,10 +1,12 @@
 from pathlib import Path
 from dataclasses import replace
 
+import pytest
+
 from response_models.models import Issue, LLMAnalysis
 
 from benchmarks.evaluators.deterministic import evaluate_deterministic
-from benchmarks.evaluators.matcher import candidate_matches
+from benchmarks.evaluators.matcher import LEGACY_MATCHER_VERSION, candidate_matches
 from benchmarks.project import load_project
 
 
@@ -19,6 +21,14 @@ def _issue(**changes: object) -> Issue:
     }
     values.update(changes)
     return Issue(**values)  # type: ignore[arg-type]
+
+
+@pytest.fixture
+def live_arrow_evidence() -> str:
+    return ("dependency.architecture: рёбра imports "
+            "package_a/service.py → package_b/repository.py и "
+            "package_b/repository.py → package_a/service.py, "
+            "обе ссылки resolution=exact; прочие детали опущены")
 
 
 def test_matcher_requires_exact_location_and_meaning_but_not_recommendation() -> None:
@@ -56,6 +66,74 @@ def test_matcher_location_is_case_sensitive_while_meaning_is_casefolded() -> Non
         {"finding_index": 0, "expected_issue_ids": ["ISSUE-001"]},
         {"finding_index": 1, "expected_issue_ids": []},
     ]
+
+
+def test_matcher_v2_has_narrow_live_import_cycle_fallback() -> None:
+    oracle = load_project(PROJECT)
+    location = "package_a/service.py, package_b/repository.py"
+    valid = _issue(
+        title="Обнаружена циклическая зависимость модулей",
+        description="Два модуля образуют цикл.", location=location,
+        evidence=("package_a/service.py imports package_b/repository.py; "
+                  "package_b/repository.py imports package_a/service.py"),
+    )
+    assert candidate_matches(LLMAnalysis(issues=[valid], strengths=[]), oracle) == [
+        {"finding_index": 0, "expected_issue_ids": ["ISSUE-001"]},
+    ]
+    assert candidate_matches(LLMAnalysis(issues=[valid], strengths=[]), oracle,
+                             version=LEGACY_MATCHER_VERSION)[0]["expected_issue_ids"] == []
+    deterministic = evaluate_deterministic(LLMAnalysis(issues=[valid], strengths=[]), oracle)
+    assert deterministic["candidate_matches"][0]["expected_issue_ids"] == []
+    assert [row["code"] for row in deterministic["violations"]] == ["invalid_location"]
+
+
+def test_matcher_v2_rejects_broad_import_cycle_fallbacks() -> None:
+    oracle = load_project(PROJECT)
+    both_edges = ("package_a/service.py imports package_b/repository.py; "
+                  "package_b/repository.py imports package_a/service.py")
+    issues = [
+        _issue(location="service.py, package_b/repository.py", evidence=both_edges),
+        _issue(location="package_a/service.py, other.py", evidence=both_edges),
+        _issue(location="package_a/service.py, package_b/repository.py",
+               evidence="package_a/service.py imports package_b/repository.py"),
+        _issue(location="package_a/service.py, package_b/repository.py",
+               evidence=("Mention package_a/service.py and package_b/repository.py. "
+                         "The imports form a cycle.")),
+    ]
+    assert [row["expected_issue_ids"] for row in
+             candidate_matches(LLMAnalysis(issues=issues, strengths=[]), oracle)] == [[], [], [], []]
+
+
+def test_matcher_v2_accepts_live_arrow_import_cycle(live_arrow_evidence: str) -> None:
+    oracle = load_project(PROJECT)
+    issue = _issue(
+        title="Архитектурная зависимость", description="Найдена проблема.",
+        location="package_a/service.py, package_b/repository.py",
+        evidence=live_arrow_evidence,
+    )
+    assert candidate_matches(LLMAnalysis(issues=[issue], strengths=[]), oracle) == [
+        {"finding_index": 0, "expected_issue_ids": ["ISSUE-001"]},
+    ]
+
+
+def test_matcher_v2_rejects_unproven_arrow_import_cycles(live_arrow_evidence: str) -> None:
+    oracle = load_project(PROJECT)
+    location = "package_a/service.py, package_b/repository.py"
+    issues = [
+        _issue(location=location, evidence=(
+            "dependency.architecture: рёбра imports "
+            "package_a/service.py → package_b/repository.py; только одно ребро")),
+        _issue(location=location, evidence=(
+            "Imports are discussed separately; dependency.architecture: рёбра "
+            "package_a/service.py → package_b/repository.py и "
+            "package_b/repository.py → package_a/service.py")),
+        _issue(location=location, evidence=live_arrow_evidence.replace(
+            "package_a/service.py →", "other/package_a/service.py →", 1)),
+        _issue(location=location, evidence=live_arrow_evidence.replace(
+            "рёбра imports", "рёбра не imports")),
+    ]
+    assert [row["expected_issue_ids"] for row in
+            candidate_matches(LLMAnalysis(issues=issues, strengths=[]), oracle)] == [[], [], [], []]
 
 
 def test_deterministic_positive_case() -> None:

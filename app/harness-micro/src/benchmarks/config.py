@@ -91,6 +91,21 @@ class VariantsConfig:
 
 
 @dataclass(frozen=True, slots=True)
+class FollowupConfig:
+    id: str
+    configuration_version: str
+    repeats: int
+    prompt: PromptConfig
+
+
+@dataclass(frozen=True, slots=True)
+class FollowupsConfig:
+    schema_version: int
+    followups_version: str
+    followups: Mapping[str, FollowupConfig]
+
+
+@dataclass(frozen=True, slots=True)
 class ModelConfig:
     url: str
     model: str
@@ -125,6 +140,7 @@ class JudgeConfig:
 class BenchmarkConfig:
     baseline: BaselineConfig
     variants: VariantsConfig
+    followups: FollowupsConfig
     models: ModelsConfig
     judge: JudgeConfig
 
@@ -257,6 +273,28 @@ def load_config(config_dir: Path | None = None, source_root: Path | None = None)
         variants.append(VariantConfig(variant_id, _integer(item["repeats"], "variant.repeats"), tool_budget, item["toolset"], item["context"]))
     variants_config = VariantsConfig(_integer(vr["schema_version"], "variants.schema_version"), _semver(vr["variants_version"], "variants.variants_version"), MappingProxyType(contexts), MappingProxyType(toolsets), tuple(variants))
 
+    followups_path = config_dir / "followups.yml"
+    followups: dict[str, FollowupConfig] = {}
+    if followups_path.is_file():
+        fr = _mapping(_read(followups_path), "followups", {"schema_version", "followups_version", "followups"})
+        for key, value in _plain_mapping(fr["followups"], "followups.followups").items():
+            item = _mapping(value, f"followups.{key}", {"id", "configuration_version", "repeats", "prompt"})
+            followup_id = _string(item["id"], f"followups.{key}.id")
+            if followup_id != key or followup_id == baseline.configuration_id or followup_id in ids:
+                raise ValueError("follow-up key/id must match and must not conflict with baseline or variants")
+            followups[key] = FollowupConfig(
+                followup_id, _semver(item["configuration_version"], f"followups.{key}.configuration_version"),
+                _integer(item["repeats"], f"followups.{key}.repeats"),
+                _prompt(item["prompt"], f"followups.{key}.prompt", source_root),
+            )
+        followups_config = FollowupsConfig(
+            _integer(fr["schema_version"], "followups.schema_version"),
+            _semver(fr["followups_version"], "followups.followups_version"),
+            MappingProxyType(followups),
+        )
+    else:
+        followups_config = FollowupsConfig(1, "1.0.0", MappingProxyType({}))
+
     mr = _mapping(_read(config_dir / "models.yml"), "models", {"schema_version", "models_version", "models"})
     models = {}
     for key, value in _plain_mapping(mr["models"], "models.models").items():
@@ -280,11 +318,11 @@ def load_config(config_dir: Path | None = None, source_root: Path | None = None)
         raise ValueError("baseline references an unknown model, context, or toolset")
     if set(baseline.required_graph_profiles) - _GRAPH_PROFILES or set(baseline.required_metrics_profiles) - _METRICS_PROFILES:
         raise ValueError("baseline requires an unknown profile")
-    if any(version != 1 for version in (baseline.schema_version, variants_config.schema_version, models_config.schema_version, judge.schema_version)):
+    if any(version != 1 for version in (baseline.schema_version, variants_config.schema_version, followups_config.schema_version, models_config.schema_version, judge.schema_version)):
         raise ValueError("schema_version must be 1")
     if len(toolsets[baseline.toolset]) != len(set(toolsets[baseline.toolset])) or any(len(tools) != len(set(tools)) for tools in toolsets.values()):
         raise ValueError("toolsets must contain unique tools")
-    return BenchmarkConfig(baseline, variants_config, models_config, judge)
+    return BenchmarkConfig(baseline, variants_config, followups_config, models_config, judge)
 
 
 def _plain_mapping(value: object, name: str) -> dict[str, Any]:

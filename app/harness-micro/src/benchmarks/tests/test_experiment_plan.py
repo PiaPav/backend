@@ -47,6 +47,7 @@ def test_plan_matrix_and_effective_identities(inputs):
     assert counts == Counter((project, configuration, repeat)
                              for project in cards for configuration in (baseline, *variants)
                              for repeat in range(1, 6 if configuration == baseline else 4))
+    assert all(slot["configuration_id"] != "followup-single-location" for slot in slots)
 
 
 def test_plan_rejects_context_alias_with_no_effect(inputs):

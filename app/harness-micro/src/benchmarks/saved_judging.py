@@ -16,7 +16,7 @@ from typing import Protocol, cast
 from benchmarks.config import JudgeConfig
 from benchmarks.evaluators import judge
 from benchmarks.evaluators.judge_client import LLMJudgeClient, is_valid_judge_result
-from benchmarks.evaluators.matcher import candidate_matches
+from benchmarks.evaluators.matcher import LEGACY_MATCHER_VERSION, MATCHER_VERSION, candidate_matches
 from benchmarks.project import _project_file, _reject_link_like, load_project
 from benchmarks.runners.run_configuration import ResolvedRunConfiguration, validate_effective_configuration
 from benchmarks.stage3_validation import read_stage3_run
@@ -145,12 +145,13 @@ async def judge_saved_run(
     if any(run[key] != getattr(effective, attr) for key, attr in scope_keys.items()):
         raise ValueError("run and effective configuration do not match")
     analysis = LLMAnalysis.model_validate(run["llm_analysis"])
-    candidates = candidate_matches(analysis, oracle)
+    historical_candidates = candidate_matches(analysis, oracle, version=LEGACY_MATCHER_VERSION)
     evaluation = run["deterministic_evaluation"]
-    if (evaluation["candidate_matches"] != candidates or
-            any(row["finding_index"] is not None and row["finding_index"] >= len(candidates)
+    if (evaluation["candidate_matches"] != historical_candidates or
+            any(row["finding_index"] is not None and row["finding_index"] >= len(historical_candidates)
                 for row in evaluation["violations"])):
         raise ValueError("saved candidate indices or IDs do not match analysis and oracle")
+    candidates = candidate_matches(analysis, oracle, version=MATCHER_VERSION)
     rubric = config.prompt.path.read_bytes()
     snapshot = run["judge_config"]
     settings = {"prompt_version": config.prompt.version, "prompt_sha256": _sha(rubric),
@@ -188,7 +189,8 @@ async def judge_saved_run(
         if reasons:
             queue.append(dict(finding_index=index, expected_issue_ids=ids, reasons=reasons))
         findings.append(row)
-    return dict(schema_version=1, run_id=run["run_id"], run_sha256=_sha(raw), mode="fixture",
+    return dict(schema_version=1, matcher_version=MATCHER_VERSION,
+                run_id=run["run_id"], run_sha256=_sha(raw), mode="fixture",
                 oracle={key: run[key] for key in identity}, rubric=settings, effective_scope=scope,
                 provenance=dict(source="local_oracle_checkout", graph="not_replayed", metrics="not_replayed",
                                 limitations=["fixture decisions are not calibrated live judgements",
