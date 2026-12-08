@@ -7,8 +7,11 @@ from response_models.models import LLMAnalysis
 from benchmarks.project import ProjectOracle
 
 
-LEGACY_MATCHER_VERSION = 1
-MATCHER_VERSION = 2
+MATCHER_V1_VERSION = 1
+MATCHER_V2_VERSION = 2
+LEGACY_MATCHER_VERSION = MATCHER_V1_VERSION
+FALLBACK_MATCHER_VERSION = MATCHER_V2_VERSION
+MATCHER_VERSION = 3
 
 
 def _mentions_reference(text: str, reference: str) -> bool:
@@ -16,6 +19,12 @@ def _mentions_reference(text: str, reference: str) -> bool:
     # A sentence-ending dot is allowed, but a dot followed by an identifier is not.
     return bool(reference and re.search(r"(?<![\w./\\-])" + re.escape(reference)
                                         + r"(?![\w/\\-]|\.[\w.])", text))
+
+
+def _v3_mentions_reference(text: str, reference: str) -> bool:
+    """Match an exact endpoint, allowing an ASCII arrow directly after it."""
+    return bool(reference and re.search(r"(?<![\w./\\-])" + re.escape(reference)
+                                        + r"(?![\w/\\]|\.[\w.]|-(?!>))", text))
 
 
 def _import_edge(evidence: str, source: str, target: str) -> bool:
@@ -30,13 +39,14 @@ def _import_edge(evidence: str, source: str, target: str) -> bool:
     return False
 
 
-def _arrow_import_cycle(evidence: str, source: str, target: str) -> bool:
+def _arrow_import_cycle(evidence: str, source: str, target: str, *, ascii_arrow: bool = False) -> bool:
     """Recognize two exact arrow edges tied to one local ``imports`` marker."""
     reference = r"(?<![\w./\\-]){}(?![\w/\\-]|\.[\w.])"
     source_ref = reference.format(re.escape(source))
     target_ref = reference.format(re.escape(target))
-    forward = source_ref + r"\s*→\s*" + target_ref
-    reverse = target_ref + r"\s*→\s*" + source_ref
+    arrow = r"\s*(?:→|->)\s*" if ascii_arrow else r"\s*→\s*"
+    forward = source_ref + arrow + target_ref
+    reverse = target_ref + arrow + source_ref
     for section in re.split(r"[;\n]+", evidence):
         if len(section) > 500 or not re.search(r"\bimports\b", section, re.IGNORECASE):
             continue
@@ -65,9 +75,62 @@ def _live_import_cycle(issue, expected) -> bool:
             or _arrow_import_cycle(issue.evidence, first, second))
 
 
+def _cycle_intent(issue, expected) -> bool:
+    """Require dependency-cycle intent in the headline or opening claim."""
+    lead = re.split(r"(?:[.!?]\s+|\n)", issue.description, maxsplit=1)[0]
+    english = tuple(re.escape(value) for value in expected.acceptable_meanings)
+    intent = re.compile(
+        r"(?:" + "|".join(english) +
+        r"|циклическ\w*\s+(?:зависимост\w*|импорт\w*)"
+        r"|цикл\w*\s+зависимост\w*|взаимн\w*\s+импорт\w*)", re.IGNORECASE)
+    negation = re.compile(r"\b(?:not|no|without|нет|не|без|отсутств\w*)\b", re.IGNORECASE)
+    for field in (issue.title, lead):
+        match = intent.search(field)
+        if match is not None and not negation.search(field[max(0, match.start() - 40):match.end() + 20]):
+            return True
+    return False
+
+
+def _v3_import_evidence(evidence: str, source: str, target: str) -> bool:
+    """Accept a local, exact two-file import claim without prescribing its notation."""
+    import_marker = re.compile(r"\bimports?\b", re.IGNORECASE)
+    negative = re.compile(r"\b(?:not|no|не|нет|без)\b", re.IGNORECASE)
+    one_sided = re.compile(
+        r"\b(?:only|sole|single|one[- ]way|unidirectional|только|одно\w*|односторон\w*)\b",
+        re.IGNORECASE,
+    )
+    for section in re.split(r"[;\n]+", evidence):
+        if len(section) > 500 or not import_marker.search(section):
+            continue
+        if not (_v3_mentions_reference(section, source) and _v3_mentions_reference(section, target)):
+            continue
+        marker = import_marker.search(section)
+        assert marker is not None
+        vicinity = section[max(0, marker.start() - 40):marker.end() + 40]
+        if negative.search(vicinity) or one_sided.search(section):
+            continue
+        return True
+    return False
+
+
+def _v3_import_cycle(issue, expected) -> bool:
+    """Match primary cycle intent and a local, exact two-endpoint import claim."""
+    if (expected.category != "dependency_cycle" or "imports" not in expected.evidence.relations
+            or len(expected.locations) != 2 or not _cycle_intent(issue, expected)):
+        return False
+    if issue.location is not None:
+        parts = tuple(part.strip() for part in issue.location.split(","))
+        if not ((len(parts) == 1 and parts[0] in expected.locations)
+                or (len(parts) == 2 and len(set(parts)) == 2
+                    and set(parts) == set(expected.locations))):
+            return False
+    first, second = expected.locations
+    return _v3_import_evidence(issue.evidence, first, second)
+
+
 def candidate_matches(analysis: LLMAnalysis, oracle: ProjectOracle, *,
                       version: int = MATCHER_VERSION) -> list[dict[str, object]]:
-    if version not in (LEGACY_MATCHER_VERSION, MATCHER_VERSION):
+    if version not in (LEGACY_MATCHER_VERSION, FALLBACK_MATCHER_VERSION, MATCHER_VERSION):
         raise ValueError("unsupported matcher version")
     result: list[dict[str, object]] = []
     for index, issue in enumerate(analysis.issues):
@@ -83,9 +146,14 @@ def candidate_matches(analysis: LLMAnalysis, oracle: ProjectOracle, *,
             exact_reference = any(_mentions_reference(issue.evidence, ref) for ref in references)
             # Generic relation labels are not references. A contradictory explicit
             # location is never rescued by a mention elsewhere in the finding.
-            if ((location_matches and (meaning_matches or exact_reference))
-                    or (issue.location is None and meaning_matches and exact_reference)
-                    or (version == MATCHER_VERSION and _live_import_cycle(issue, expected))):
+            legacy_match = ((location_matches and (meaning_matches or exact_reference))
+                            or (issue.location is None and meaning_matches and exact_reference))
+            if ((version in (LEGACY_MATCHER_VERSION, FALLBACK_MATCHER_VERSION) and legacy_match)
+                    or (version == FALLBACK_MATCHER_VERSION and _live_import_cycle(issue, expected))
+                    or (version == MATCHER_VERSION and expected.category == "dependency_cycle"
+                        and _v3_import_cycle(issue, expected))
+                    or (version == MATCHER_VERSION and expected.category != "dependency_cycle"
+                        and legacy_match)):
                 matches.append(expected.id)
         result.append({"finding_index": index, "expected_issue_ids": matches})
     return result

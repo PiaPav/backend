@@ -1,0 +1,21 @@
+{
+  "schema_version": 1,
+  "notes": [
+    {
+      "name": "historical_ru_arrow_evidence",
+      "title": "Циклическая зависимость модулей",
+      "description": "Модули образуют цикл.",
+      "location": "package_a/service.py, package_b/repository.py",
+      "evidence": "рёбра imports package_a/service.py → package_b/repository.py и package_b/repository.py → package_a/service.py",
+      "expected": {"1": [], "2": ["ISSUE-001"], "3": ["ISSUE-001"]}
+    },
+    {
+      "name": "follow_up_single_edge_is_not_primary_proof",
+      "title": "Architecture note",
+      "description": "Coupling was observed. Follow-up: dependency cycle.",
+      "location": null,
+      "evidence": "file:package_a/service.py -> file:package_b/repository.py",
+      "expected": {"1": ["ISSUE-001"], "2": ["ISSUE-001"], "3": []}
+    }
+  ]
+}

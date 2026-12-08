@@ -42,7 +42,11 @@ def test_saved_stage3_artifacts_replay_offline(offline_loop, inputs, tmp_path, p
     root = Path(__file__).resolve().parents[1] / "projects"
     requires_graph = project_id == "import_cycle"
     issue = envelope.llm_analysis["issues"][0]
-    if not requires_graph:
+    if requires_graph:
+        issue = dict(issue, title="Dependency cycle",
+                     evidence=("imports:package_a/service.py->package_b/repository.py; "
+                               "the files form a mutual dependency"))
+    else:
         oracle = load_project(root / project_id)
         issue = dict(title="Shared mutable default in add_tag", severity="medium",
                      description="Mutable default shares tags across calls that omit the list.",

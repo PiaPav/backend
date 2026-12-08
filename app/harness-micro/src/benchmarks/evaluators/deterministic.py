@@ -67,8 +67,8 @@ def evaluate_deterministic(analysis: LLMAnalysis, oracle: ProjectOracle) -> dict
         {"name": "forbidden_claims", "passed": forbidden_ok, "details": None if forbidden_ok else "literal forbidden claim lexical signal found"},
         {"name": "exact_duplicates", "passed": duplicate_ok, "details": None if duplicate_ok else "duplicate issue found"},
     ]
-    # Stage 3 candidate rows are a historical v1 contract. Matcher v2 is used
-    # only by newly produced judge sidecars and is explicitly labelled there.
+    # Stage 3 candidate rows are a historical v1 contract. New matcher versions
+    # are used only by judge sidecars and are explicitly labelled there.
     return {"checks": checks,
             "candidate_matches": candidate_matches(analysis, oracle, version=LEGACY_MATCHER_VERSION),
             "violations": violations}

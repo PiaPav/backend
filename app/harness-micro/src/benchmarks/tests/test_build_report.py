@@ -40,7 +40,7 @@ def artifact(inputs):
 
 
 def _artifact(template, slot, decisions, *, status="passed", location=2, counts=(0, 0, 0),
-              partial=False, error_vote=False, required_graph=False):
+              partial=False, error_vote=False, required_graph=False, matcher_version=None):
     identity = f'{slot["project_id"]}-{slot["configuration_id"]}-{slot["repeat"]}'
     candidates = [dict(finding_index=index, expected_issue_ids=[issue] if issue else [])
                   for index, (issue, _) in enumerate(decisions)]
@@ -80,9 +80,11 @@ def _artifact(template, slot, decisions, *, status="passed", location=2, counts=
     judge = dict(schema_version=1, run_id=identity, run_sha256=digest, mode="fixture", findings=findings,
                  oracle={key: run[key] for key in ORACLE_KEYS},
                  rubric={key: run["judge_config"][key] for key in RUBRIC_KEYS},
-                 effective_scope=dict({key: run[key] for key in SCOPE_KEYS}, tools=[],
-                                      graph_profile_id="fixture", metrics_profile_id="fixture",
-                                      source_access_configured=False), reviewer_queue=queue)
+                  effective_scope=dict({key: run[key] for key in SCOPE_KEYS}, tools=[],
+                                       graph_profile_id="fixture", metrics_profile_id="fixture",
+                                       source_access_configured=False), reviewer_queue=queue)
+    if matcher_version is not None:
+        judge["matcher_version"] = matcher_version
     return raw, judge, raw
 
 
@@ -180,6 +182,15 @@ def test_rejects_duplicate_and_unbound_artifacts(artifact):
         build_report(plan, [defect], [run], [judge])
 
 
+@pytest.mark.parametrize("matcher_version", [1, 2, 3])
+def test_replays_explicit_v1_v2_v3_sidecars(artifact, matcher_version):
+    defect = _project("defect", ("high",))
+    slot = _slot(defect, "baseline")
+    run, judge, _ = artifact(slot, [("ISSUE-001", 3)], matcher_version=matcher_version)
+    report = build_report(dict(schema_version=1, slots=[slot]), [defect], [run], [judge])
+    assert report["configurations"]["baseline"]["adjudication"]["assessed"] == 1
+
+
 @pytest.mark.parametrize("reason", ["required_graph_missing", "unresolved_consensus"])
 def test_queued_confirmed_finding_is_not_assessed(artifact, reason):
     graph = reason == "required_graph_missing"
@@ -269,7 +280,7 @@ def test_rejects_inconsistent_replay_artifacts(artifact, field):
     elif field == "graph":
         finding["evidence"]["graph"] = {"status": "available"}
     else:
-        judge["matcher_version"] = 3
+        judge["matcher_version"] = 4
     with pytest.raises(ValueError):
         build_report(dict(schema_version=1, slots=[slot]), [defect], [raw], [judge])
 

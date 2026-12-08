@@ -13,7 +13,8 @@ from statistics import median
 
 from benchmarks.evaluators.judge import consensus
 from benchmarks.evaluators.judge_client import is_valid_judge_result
-from benchmarks.evaluators.matcher import LEGACY_MATCHER_VERSION, MATCHER_VERSION, candidate_matches
+from benchmarks.evaluators.matcher import (FALLBACK_MATCHER_VERSION, LEGACY_MATCHER_VERSION,
+                                           MATCHER_VERSION, candidate_matches)
 from benchmarks.experiment_plan import bind_runs
 from benchmarks.project import ProjectOracle
 from benchmarks.run_store import _validate_run_id
@@ -176,11 +177,12 @@ def _evidence(value, scope: dict, location: str | None) -> dict:
 def _judgments(artifact: dict, run: dict, candidates: list[list[str]],
                 oracle: ProjectOracle) -> tuple[list[dict] | None, list[dict]]:
     matcher_version = artifact.get("matcher_version", LEGACY_MATCHER_VERSION)
-    if type(matcher_version) is not int or matcher_version not in (LEGACY_MATCHER_VERSION, MATCHER_VERSION):
+    if type(matcher_version) is not int or matcher_version not in (
+            LEGACY_MATCHER_VERSION, FALLBACK_MATCHER_VERSION, MATCHER_VERSION):
         raise ValueError("invalid judge matcher_version")
-    if matcher_version == MATCHER_VERSION:
+    if matcher_version != LEGACY_MATCHER_VERSION:
         candidates = [row["expected_issue_ids"] for row in candidate_matches(
-            LLMAnalysis.model_validate(run["llm_analysis"]), oracle, version=MATCHER_VERSION)]
+            LLMAnalysis.model_validate(run["llm_analysis"]), oracle, version=matcher_version)]
     scope = _scope(artifact, run)
     settings = run["judge_config"]
     repeats = settings["evaluations_per_finding"]
