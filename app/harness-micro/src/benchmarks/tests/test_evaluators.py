@@ -8,7 +8,8 @@ from response_models.models import Issue, LLMAnalysis
 
 from benchmarks.evaluators.deterministic import evaluate_deterministic
 from benchmarks.evaluators.matcher import (FALLBACK_MATCHER_VERSION, LEGACY_MATCHER_VERSION,
-                                           MATCHER_VERSION, candidate_matches)
+                                           MATCHER_V3_VERSION, MATCHER_VERSION,
+                                           SUPPORTED_MATCHER_VERSIONS, candidate_matches)
 from benchmarks.project import load_project
 
 
@@ -155,7 +156,7 @@ def test_matcher_v3_requires_primary_intent_exact_endpoints_and_import_edges() -
                evidence=evidence),
     ]
     assert [row["expected_issue_ids"] for row in candidate_matches(
-        LLMAnalysis(issues=issues, strengths=[]), oracle, version=MATCHER_VERSION)] == [
+        LLMAnalysis(issues=issues, strengths=[]), oracle, version=MATCHER_V3_VERSION)] == [
         ["ISSUE-001"], ["ISSUE-001"], ["ISSUE-001"], ["ISSUE-001"]]
 
 
@@ -177,7 +178,7 @@ def test_matcher_v3_rejects_late_evidence_recommendation_and_negated_intent(
                 "package_b/repository.py → package_a/service.py")
     issue = _issue(**{"evidence": evidence, **changes})
     assert candidate_matches(LLMAnalysis(issues=[issue], strengths=[]), oracle,
-                             version=MATCHER_VERSION)[0]["expected_issue_ids"] == []
+                             version=MATCHER_V3_VERSION)[0]["expected_issue_ids"] == []
 
 
 @pytest.mark.parametrize("evidence", [
@@ -189,8 +190,10 @@ def test_matcher_v3_rejects_late_evidence_recommendation_and_negated_intent(
 def test_matcher_v3_accepts_local_exact_import_evidence_formats(evidence: str) -> None:
     oracle = load_project(PROJECT)
     issue = _issue(title="Dependency cycle", location=None, evidence=evidence)
-    assert candidate_matches(LLMAnalysis(issues=[issue], strengths=[]), oracle,
-                              version=MATCHER_VERSION)[0]["expected_issue_ids"] == ["ISSUE-001"]
+    analysis = LLMAnalysis(issues=[issue], strengths=[])
+    for version in (MATCHER_V3_VERSION, MATCHER_VERSION):
+        assert candidate_matches(analysis, oracle, version=version)[0]["expected_issue_ids"] == [
+            "ISSUE-001"]
 
 
 def test_matcher_v3_ascii_arrow_does_not_weaken_long_path_prefix_guard() -> None:
@@ -200,7 +203,7 @@ def test_matcher_v3_ascii_arrow_does_not_weaken_long_path_prefix_guard() -> None
         evidence="imports:other/package_a/service.py->package_b/repository.py (cycle)",
     )
     assert candidate_matches(LLMAnalysis(issues=[issue], strengths=[]), oracle,
-                             version=MATCHER_VERSION)[0]["expected_issue_ids"] == []
+                             version=MATCHER_V3_VERSION)[0]["expected_issue_ids"] == []
 
 
 def test_dependency_cycle_note_fixtures_replay_v1_v2_v3() -> None:
@@ -210,9 +213,41 @@ def test_dependency_cycle_note_fixtures_replay_v1_v2_v3() -> None:
     for note in fixture["notes"]:
         issue = _issue(**{key: note[key] for key in ("title", "description", "location", "evidence")})
         analysis = LLMAnalysis(issues=[issue], strengths=[])
-        for version in (LEGACY_MATCHER_VERSION, FALLBACK_MATCHER_VERSION, MATCHER_VERSION):
+        for version in (LEGACY_MATCHER_VERSION, FALLBACK_MATCHER_VERSION, MATCHER_V3_VERSION):
             assert candidate_matches(analysis, oracle, version=version)[0]["expected_issue_ids"] == (
                 note["expected"][str(version)])
+
+
+def test_matcher_v4_versions_and_fresh_run_excerpt() -> None:
+    assert SUPPORTED_MATCHER_VERSIONS == (1, 2, 3, 4)
+    oracle = load_project(PROJECT)
+    issue = _issue(
+        title="Циклическая зависимость между пакетами package_a и package_b",
+        description=("Модули ссылаются друг на друга встречными импортами: "
+                     "package_a/service.py импортирует package_b.repository, а "
+                     "package_b/repository.py импортирует package_a.service."),
+        location="package_a/service.py; package_b/repository.py",
+        evidence=("package_a/service.py: `from package_b import repository`; "
+                  "package_b/repository.py: `from package_a import service`, "
+                  "`return service.load_item(item_id)`.")
+    )
+    assert candidate_matches(LLMAnalysis(issues=[issue], strengths=[]), oracle) == [
+        {"finding_index": 0, "expected_issue_ids": ["ISSUE-001"]},
+    ]
+
+
+@pytest.mark.parametrize("changes", [
+    {"evidence": ("Mentions cycle and paths package_a/service.py; "
+                  "package_b/repository.py, but supplies no import statements.")},
+    {"evidence": "package_a/service.py: `from package_b import repository`"},
+    {"evidence": ("package_a/service.py: `from package_b import repository`; "
+                  "other/package_b/repository.py: `from package_a import service`")},
+])
+def test_matcher_v4_requires_both_exact_python_import_sides(changes: dict[str, object]) -> None:
+    oracle = load_project(PROJECT)
+    issue = _issue(title="Dependency cycle", location=None, **changes)
+    assert candidate_matches(LLMAnalysis(issues=[issue], strengths=[]), oracle)[0][
+        "expected_issue_ids"] == []
 
 
 def test_deterministic_positive_case() -> None:

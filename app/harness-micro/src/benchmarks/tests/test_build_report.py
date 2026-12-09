@@ -2,12 +2,14 @@ import hashlib
 import json
 from dataclasses import asdict
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 
 from benchmarks.evaluators.judge import consensus
 from benchmarks.project import Evidence, ExpectedFinding, ProjectOracle, RequiredData
 from benchmarks.reports.build_report import build_report, render_json
+from benchmarks.reports import build_report as build_report_module
 from benchmarks.run_result import build_run_result
 from benchmarks.saved_judging import ORACLE_KEYS, RUBRIC_KEYS, SCOPE_KEYS
 from benchmarks.tests.test_stage3_result import inputs  # noqa: F401 - shared fixture
@@ -40,8 +42,8 @@ def artifact(inputs):
 
 
 def _artifact(template, slot, decisions, *, status="passed", location=2, counts=(0, 0, 0),
-              partial=False, error_vote=False, error_vote_indices=(), required_graph=False,
-              matcher_version=None):
+               partial=False, error_vote=False, error_vote_indices=(), required_graph=False,
+               matcher_version=None, mode="fixture"):
     identity = f'{slot["project_id"]}-{slot["configuration_id"]}-{slot["repeat"]}'
     candidates = [dict(finding_index=index, expected_issue_ids=[issue] if issue else [])
                   for index, (issue, _) in enumerate(decisions)]
@@ -78,7 +80,7 @@ def _artifact(template, slot, decisions, *, status="passed", location=2, counts=
             ["required_graph_missing"] if required_graph else [])
         if reasons:
             queue.append(dict(candidates[index], reasons=reasons))
-    judge = dict(schema_version=1, run_id=identity, run_sha256=digest, mode="fixture", findings=findings,
+    judge = dict(schema_version=1, run_id=identity, run_sha256=digest, mode=mode, findings=findings,
                  oracle={key: run[key] for key in ORACLE_KEYS},
                  rubric={key: run["judge_config"][key] for key in RUBRIC_KEYS},
                   effective_scope=dict({key: run[key] for key in SCOPE_KEYS}, tools=[],
@@ -86,6 +88,9 @@ def _artifact(template, slot, decisions, *, status="passed", location=2, counts=
                                        source_access_configured=False), reviewer_queue=queue)
     if matcher_version is not None:
         judge["matcher_version"] = matcher_version
+    if mode == "live":
+        judge["schema_version"] = 2
+        judge["judge_config"] = dict(run["judge_config"])
     return raw, judge, raw
 
 
@@ -281,7 +286,7 @@ def test_rejects_inconsistent_replay_artifacts(artifact, field):
     elif field == "graph":
         finding["evidence"]["graph"] = {"status": "available"}
     else:
-        judge["matcher_version"] = 4
+        judge["matcher_version"] = 5
     with pytest.raises(ValueError):
         build_report(dict(schema_version=1, slots=[slot]), [defect], [raw], [judge])
 
@@ -355,3 +360,74 @@ def test_mvp_clean_project_empty_run_without_sidecar_is_fully_adjudicated(artifa
     assert clean_stats == dict(eligible_runs=1, emitted_runs=0, emission_rate=0,
                                judge_artifacts=0, fully_adjudicated_runs=1,
                                adjudication_coverage=1, resolved_unsupported_runs=0)
+
+
+def test_report_origin_is_explicit_without_sidecars_and_replay_is_fixture(artifact):
+    defect = _project("defect", ("high",))
+    slot = _slot(defect, "baseline")
+    run, judge, _ = artifact(slot, [("ISSUE-001", 3)])
+    missing = build_report(dict(schema_version=1, slots=[slot]), [defect], [run])
+    assert missing["mode"] is missing["judge_origin"] is None
+    assert missing["configurations"]["baseline"]["slots"][0]["judge_origin"] is None
+    replay = build_report(dict(schema_version=1, slots=[slot]), [defect], [run], [judge])
+    assert replay["mode"] == replay["judge_origin"] == "fixture"
+    assert replay["configurations"]["baseline"]["slots"][0]["judge_origin"] == "fixture"
+
+
+def test_rejects_mixed_sidecar_modes_and_v1_live(artifact):
+    defect = _project("defect", ("high",))
+    slots = [_slot(defect, "baseline", repeat) for repeat in (1, 2)]
+    first_run, fixture, _ = artifact(slots[0], [("ISSUE-001", 3)])
+    second_run, live, _ = artifact(slots[1], [("ISSUE-001", 3)])
+    live["mode"] = "live"
+    with pytest.raises(ValueError, match="schema v2"):
+        build_report(dict(schema_version=1, slots=[slots[1]]), [defect], [second_run], [live])
+    live["schema_version"] = 2
+    with pytest.raises(ValueError, match="mix judge modes"):
+        build_report(dict(schema_version=1, slots=slots), [defect], [first_run, second_run],
+                     [fixture, live])
+
+
+def test_cli_baseline_filter_stdout_and_write_once(tmp_path, monkeypatch, capsys):
+    projects_root = tmp_path / "projects"
+    for index in range(6):
+        project = projects_root / f"p{index}"
+        project.mkdir(parents=True)
+        (project / "benchmark.yml").write_text("fixture", encoding="utf-8")
+    config = SimpleNamespace(baseline=SimpleNamespace(configuration_id="baseline"))
+    monkeypatch.setattr(build_report_module, "load_config", lambda path: config)
+    monkeypatch.setattr(build_report_module, "load_project", lambda path: path.name)
+    slots = [dict(configuration_id="baseline", repeat=repeat) for repeat in range(30)] + [
+        dict(configuration_id="variant", repeat=repeat) for repeat in range(126)]
+    monkeypatch.setattr(build_report_module, "build_plan",
+                        lambda loaded_config, projects: dict(schema_version=1, slots=slots))
+
+    def fake_report(plan, projects, runs, judges, **kwargs):
+        return {"planned": len(plan["slots"]), "runs": len(runs)}
+
+    monkeypatch.setattr(build_report_module, "build_report", fake_report)
+    arguments = ["--config-dir", str(tmp_path), "--projects-root", str(projects_root),
+                 "--baseline-only"]
+    assert build_report_module.main(arguments) == 0
+    assert json.loads(capsys.readouterr().out) == {"planned": 30, "runs": 0}
+
+    output = tmp_path / "report.json"
+    assert build_report_module.main([*arguments, "--output", str(output)]) == 0
+    assert json.loads(output.read_text(encoding="utf-8")) == {"planned": 30, "runs": 0}
+    assert build_report_module.main([*arguments, "--output", str(output)]) == 2
+    assert capsys.readouterr().err == "build_report: report generation failed\n"
+
+
+@pytest.mark.parametrize("arguments", [
+    ["--unknown", "secret-input"],
+    ["--config-dir", "secret-config", "--projects-root", "secret-projects"],
+])
+def test_cli_errors_never_echo_arguments_or_runtime_details(arguments, monkeypatch, capsys):
+    monkeypatch.setattr(build_report_module, "load_config",
+                        lambda path: (_ for _ in ()).throw(OSError("secret-runtime-detail")))
+    assert build_report_module.main(arguments) == 2
+    captured = capsys.readouterr()
+    assert captured.out == ""
+    assert captured.err == "build_report: report generation failed\n"
+    assert not any(secret in captured.err for secret in
+                   ("secret-input", "secret-config", "secret-projects", "secret-runtime-detail"))

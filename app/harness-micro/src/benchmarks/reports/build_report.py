@@ -2,10 +2,12 @@
 
 from __future__ import annotations
 
+import argparse
 import hashlib
 import json
 import math
 import re
+import sys
 from collections.abc import Iterable, Mapping
 from dataclasses import asdict
 from pathlib import Path
@@ -13,11 +15,12 @@ from statistics import median
 
 from benchmarks.evaluators.judge import consensus
 from benchmarks.evaluators.judge_client import is_valid_judge_result
-from benchmarks.evaluators.matcher import (FALLBACK_MATCHER_VERSION, LEGACY_MATCHER_VERSION,
-                                           MATCHER_VERSION, candidate_matches)
-from benchmarks.experiment_plan import bind_runs
+from benchmarks.evaluators.matcher import (LEGACY_MATCHER_VERSION, SUPPORTED_MATCHER_VERSIONS,
+                                           candidate_matches)
+from benchmarks.config import load_config
+from benchmarks.experiment_plan import bind_runs, build_plan
 from benchmarks.evidence import load_evidence_bundle
-from benchmarks.project import ProjectOracle
+from benchmarks.project import ProjectOracle, load_project
 from benchmarks.run_store import _validate_run_id
 from benchmarks.saved_judging import EVIDENCE_KINDS, ORACLE_KEYS, RUBRIC_KEYS, SCOPE_KEYS, review_reasons
 from benchmarks.stage3_validation import read_stage3_run
@@ -32,6 +35,12 @@ _TOKENS = ("prompt_tokens", "completion_tokens", "total_tokens",
 _Q = dict(recall=.45, precision=.25, evidence_score=.15,
           location_score=.10, recommendation_score=.05)
 _STATUSES = ("passed", "failed", "infrastructure_error")
+_CLI_ERROR = "build_report: report generation failed\n"
+
+
+class _SafeArgumentParser(argparse.ArgumentParser):
+    def error(self, message: str) -> None:
+        raise ValueError("invalid command line")
 
 
 def _object(value: object, label: str) -> dict:
@@ -185,10 +194,9 @@ def _evidence(value, scope: dict, location: str | None, replayed: dict | None = 
 
 
 def _judgments(artifact: dict, run: dict, candidates: list[list[str]],
-                 oracle: ProjectOracle, bundle=None) -> tuple[list[dict], list[dict]]:
+                  oracle: ProjectOracle, bundle=None, *, mode: str) -> tuple[list[dict], list[dict]]:
     matcher_version = artifact.get("matcher_version", LEGACY_MATCHER_VERSION)
-    if type(matcher_version) is not int or matcher_version not in (
-            LEGACY_MATCHER_VERSION, FALLBACK_MATCHER_VERSION, MATCHER_VERSION):
+    if type(matcher_version) is not int or matcher_version not in SUPPORTED_MATCHER_VERSIONS:
         raise ValueError("invalid judge matcher_version")
     if matcher_version != LEGACY_MATCHER_VERSION:
         candidates = [row["expected_issue_ids"] for row in candidate_matches(
@@ -231,7 +239,9 @@ def _judgments(artifact: dict, run: dict, candidates: list[list[str]],
                     raise ValueError("invalid completed evaluation")
                 votes.append(claims > 0)
             elif (set(evaluation) != base | {"reason"} or evaluation.get("status") != "judge_error"
-                  or result is not None or evaluation["reason"] not in ("fixture_evaluation_failed", "invalid_fixture_decision")):
+                  or result is not None or evaluation["reason"] not in (
+                      ("fixture_evaluation_failed", "invalid_fixture_decision") if mode == "fixture" else
+                      ("live_judge_error", "live_infrastructure_error", "invalid_live_decision"))):
                 raise ValueError("invalid evaluation error envelope")
         decision = consensus(evaluations, settings["confidence_threshold"], repeats)
         if not _same(item.get("consensus"), asdict(decision)):
@@ -389,14 +399,30 @@ def build_report(
         raise ValueError("manifests must map run_id to a manifest path")
     used_manifests = set()
     judged = {}
+    report_mode = None
+    live_snapshot = None
     for source in judges:
         judge = _judge_version(source if isinstance(source, dict) else _decode(Path(source).read_bytes()))
         identity = _run_id(judge)
         if identity in judged or identity not in by_id:
             raise ValueError("duplicate or unbound judge run_id")
         key, digest = by_id[identity]
-        if judge.get("mode") != "fixture" or _sha(judge.get("run_sha256")) != digest:
+        mode = judge.get("mode")
+        if mode not in ("fixture", "live") or _sha(judge.get("run_sha256")) != digest:
             raise ValueError("judge mode or run-byte hash mismatch")
+        if mode == "live" and judge["schema_version"] != 2:
+            raise ValueError("live judge sidecars require schema v2")
+        if report_mode is not None and report_mode != mode:
+            raise ValueError("cannot mix judge modes in one report")
+        report_mode = mode
+        if mode == "live":
+            snapshot_value = _object(judge.get("judge_config"), "judge_config")
+            if not _same(snapshot_value, bound[key]["judge_config"]):
+                raise ValueError("live judge_config does not match run")
+            snapshot = json.dumps(snapshot_value, sort_keys=True, allow_nan=False)
+            if live_snapshot is not None and live_snapshot != snapshot:
+                raise ValueError("live judge snapshots do not match")
+            live_snapshot = snapshot
         if bound[key]["technical_result"]["status"] != "passed":
             raise ValueError("judge supplied for a non-passing run")
         bundle = None
@@ -409,7 +435,8 @@ def build_report(
                 raise ValueError("judge evidence binding does not match verified bundle")
         elif "evidence_binding" in judge:
             raise ValueError("schema v1 judge cannot contain evidence binding")
-        judged[identity] = _judgments(judge, bound[key], candidates[key], oracles[key[0]][0], bundle)
+        judged[identity] = _judgments(judge, bound[key], candidates[key], oracles[key[0]][0], bundle,
+                                      mode=mode)
     if set(manifests) != used_manifests:
         raise ValueError("unbound evidence manifest")
 
@@ -479,8 +506,9 @@ def build_report(
                             aggregate["eligible"] += 1
                             aggregate[outcome] += 1
             coverage.append(dict(project_id=key[0], repeat=key[2], run_id=identity,
-                                 run_sha256=digest, technical_status=status, quality_status=state,
-                                 q=run_q, reviewer_queue=queue))
+                                  run_sha256=digest, technical_status=status, quality_status=state,
+                                  q=run_q, reviewer_queue=queue,
+                                  judge_origin=(report_mode if identity in judged else None)))
         for issues in detection.values():
             for counts in issues.values():
                 counts["detection_rate"] = _ratio(counts["detected_runs"], counts["assessed_runs"])
@@ -522,7 +550,8 @@ def build_report(
                 value, reference = group["quality"][field], baseline["quality"][field]
                 metrics[field] = None if value is None or reference is None else value - reference
             deltas[name] = metrics
-    return dict(schema_version=1, mode="fixture", configurations=configurations,
+    return dict(schema_version=1, mode=report_mode, judge_origin=report_mode,
+                configurations=configurations,
                 baseline_configuration_id=baseline_configuration_id,
                 baseline_delta_method="descriptive_unmatched_cohorts", baseline_deltas=deltas,
                 quality_weights=dict(_Q), selection=None, recommendation=None)
@@ -531,3 +560,53 @@ def build_report(
 def render_json(report: dict) -> str:
     """Return a stable JSON report, suitable for UTF-8 persistence by the caller."""
     return json.dumps(report, ensure_ascii=False, sort_keys=True, indent=2, allow_nan=False) + "\n"
+
+
+def _arguments(argv: list[str] | None = None) -> argparse.Namespace:
+    parser = _SafeArgumentParser(description="Build an offline benchmark report")
+    parser.add_argument("--config-dir", type=Path, required=True)
+    parser.add_argument("--projects-root", type=Path, required=True)
+    parser.add_argument("--baseline-only", action="store_true")
+    parser.add_argument("--run", type=Path, action="append", default=[])
+    parser.add_argument("--judge", type=Path, action="append", default=[])
+    parser.add_argument("--manifest", nargs=2, action="append", metavar=("RUN_ID", "PATH"), default=[])
+    parser.add_argument("--output", type=Path)
+    return parser.parse_args(argv)
+
+
+def main(argv: list[str] | None = None) -> int:
+    """CLI entry point; all inputs are local and output is write-once."""
+    try:
+        args = _arguments(argv)
+        config = load_config(args.config_dir)
+        root = args.projects_root.resolve(strict=True)
+        projects = [load_project(path.parent) for path in sorted(root.glob("*/benchmark.yml"))]
+        plan = build_plan(config, projects)
+        if args.baseline_only:
+            baseline = config.baseline.configuration_id
+            plan = dict(plan, slots=[slot for slot in plan["slots"]
+                                     if slot["configuration_id"] == baseline])
+        manifests = {}
+        for run_id, path in args.manifest:
+            if run_id in manifests:
+                raise ValueError(f"duplicate manifest run_id: {run_id}")
+            manifests[run_id] = Path(path)
+        inputs = {*args.run, *args.judge, *manifests.values()}
+        if args.output is not None and args.output in inputs:
+            raise ValueError("output must not overwrite an input")
+        rendered = render_json(build_report(plan, projects, args.run, args.judge,
+                                             baseline_configuration_id=config.baseline.configuration_id,
+                                             manifests=manifests))
+        if args.output is None:
+            sys.stdout.write(rendered)
+        else:
+            with args.output.open("x", encoding="utf-8", newline="\n") as stream:
+                stream.write(rendered)
+    except (OSError, ValueError):
+        sys.stderr.write(_CLI_ERROR)
+        return 2
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

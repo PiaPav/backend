@@ -11,7 +11,11 @@ MATCHER_V1_VERSION = 1
 MATCHER_V2_VERSION = 2
 LEGACY_MATCHER_VERSION = MATCHER_V1_VERSION
 FALLBACK_MATCHER_VERSION = MATCHER_V2_VERSION
-MATCHER_VERSION = 3
+MATCHER_V3_VERSION = 3
+MATCHER_VERSION = 4
+SUPPORTED_MATCHER_VERSIONS = (
+    LEGACY_MATCHER_VERSION, FALLBACK_MATCHER_VERSION, MATCHER_V3_VERSION, MATCHER_VERSION,
+)
 
 
 def _mentions_reference(text: str, reference: str) -> bool:
@@ -128,9 +132,45 @@ def _v3_import_cycle(issue, expected) -> bool:
     return _v3_import_evidence(issue.evidence, first, second)
 
 
+def _python_import_edge(evidence: str, source: str, target: str) -> bool:
+    """Recognize an exact source path followed by its concrete Python import."""
+    target_module = target.removesuffix(".py").replace("/", ".")
+    package, _, name = target_module.rpartition(".")
+    imports = [r"\bimport\s+" + re.escape(target_module) + r"\b"]
+    if package:
+        imports.append(r"\bfrom\s+" + re.escape(package) + r"\s+import\s+" +
+                       re.escape(name) + r"\b")
+    source_ref = r"(?<![\w./\\-])" + re.escape(source) + r"(?![\w/\\-]|\.[\w.])"
+    for section in re.split(r"[;\n]+", evidence):
+        if (len(section) <= 500 and re.search(source_ref, section)
+                and any(re.search(pattern, section) for pattern in imports)):
+            return True
+    return False
+
+
+def _v4_import_cycle(issue, expected) -> bool:
+    """Extend v3 with the live two-statement Python import form."""
+    if (expected.category != "dependency_cycle" or "imports" not in expected.evidence.relations
+            or len(expected.locations) != 2 or not _cycle_intent(issue, expected)):
+        return False
+    if issue.location is not None:
+        parts = tuple(part.strip() for part in re.split(r"[;,]", issue.location))
+        if not ((len(parts) == 1 and parts[0] in expected.locations)
+                or (len(parts) == 2 and len(set(parts)) == 2
+                    and set(parts) == set(expected.locations))):
+            return False
+    first, second = expected.locations
+    return (_v3_import_evidence(issue.evidence, first, second)
+            or (_import_edge(issue.evidence, first, second)
+                and _import_edge(issue.evidence, second, first))
+            or _arrow_import_cycle(issue.evidence, first, second, ascii_arrow=True)
+            or (_python_import_edge(issue.evidence, first, second)
+                and _python_import_edge(issue.evidence, second, first)))
+
+
 def candidate_matches(analysis: LLMAnalysis, oracle: ProjectOracle, *,
                       version: int = MATCHER_VERSION) -> list[dict[str, object]]:
-    if version not in (LEGACY_MATCHER_VERSION, FALLBACK_MATCHER_VERSION, MATCHER_VERSION):
+    if version not in SUPPORTED_MATCHER_VERSIONS:
         raise ValueError("unsupported matcher version")
     result: list[dict[str, object]] = []
     for index, issue in enumerate(analysis.issues):
@@ -150,8 +190,12 @@ def candidate_matches(analysis: LLMAnalysis, oracle: ProjectOracle, *,
                             or (issue.location is None and meaning_matches and exact_reference))
             if ((version in (LEGACY_MATCHER_VERSION, FALLBACK_MATCHER_VERSION) and legacy_match)
                     or (version == FALLBACK_MATCHER_VERSION and _live_import_cycle(issue, expected))
-                    or (version == MATCHER_VERSION and expected.category == "dependency_cycle"
+                    or (version == MATCHER_V3_VERSION and expected.category == "dependency_cycle"
                         and _v3_import_cycle(issue, expected))
+                    or (version == MATCHER_V3_VERSION and expected.category != "dependency_cycle"
+                        and legacy_match)
+                    or (version == MATCHER_VERSION and expected.category == "dependency_cycle"
+                        and _v4_import_cycle(issue, expected))
                     or (version == MATCHER_VERSION and expected.category != "dependency_cycle"
                         and legacy_match)):
                 matches.append(expected.id)

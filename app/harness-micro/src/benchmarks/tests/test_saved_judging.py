@@ -8,10 +8,14 @@ from types import SimpleNamespace
 import pytest
 
 from benchmarks.config import load_config
+from benchmarks.evaluators.judge_client import JudgeTechnicalResult
+from benchmarks.evaluators.matcher import MATCHER_VERSION
 from benchmarks.run_result import build_run_result
 from benchmarks.reports.build_report import build_report
-from benchmarks.saved_judging import _source, judge_saved_run, review_reasons, write_judge_evidence
+from benchmarks.saved_judging import (main, _source, judge_saved_run, judge_saved_run_live,
+                                      review_reasons, write_judge_evidence)
 from benchmarks.tests.test_stage3_result import inputs  # noqa: F401 - shared fixture
+from benchmarks.reports import build_report as build_report_module
 
 
 class Scripted:
@@ -24,6 +28,69 @@ class Scripted:
         return dict(matched_issue_id=self.matched_id, verdict="confirmed", category_score=2,
                     location_score=2, evidence_score=3, severity_score=2, recommendation_score=2,
                     unsupported_claims=["fixture-private-text"], confidence=1)
+
+
+class ScriptedLiveClient:
+    def __init__(self, config, events):
+        self.events = events
+        self.calls = 0
+
+    async def __aenter__(self):
+        self.events.append("connect")
+        return self
+
+    async def __aexit__(self, *args):
+        self.events.append("close")
+
+    async def evaluate(self, messages):
+        payload = json.loads(messages[1]["content"])
+        ids = [card["id"] for card in payload["candidate_expected_cards"]]
+        self.calls += 1
+        decision = dict(matched_issue_id=ids[0] if ids else None,
+                        verdict="confirmed" if ids else "unsupported", category_score=2,
+                        location_score=2, evidence_score=3, severity_score=2,
+                        recommendation_score=2, unsupported_claims=["never persist me"], confidence=1)
+        return JudgeTechnicalResult("completed", decision, None, "private-model",
+                                    f"private-id-{self.calls}", {"total_tokens": 99}, .5, 0)
+
+
+@pytest.fixture
+def verified_test_bundle(tmp_path, monkeypatch):
+    class Bundle:
+        binding = {"fixture_bundle": "verified"}
+
+        def select_for_judging(self, cards):
+            rows = [{"finding_id": card.id, "status": "unavailable", "reason": "evidence_not_found"}
+                    for card in cards]
+            return {
+                "graph": {"status": "missing", "reason": "evidence_not_found",
+                          "schema_version": 1, "findings": rows},
+                "metrics": {"status": "missing", "reason": "evidence_not_found",
+                            "schema_version": 1, "findings": rows},
+            }
+
+    manifest = tmp_path / "verified-manifest.json"
+    loader = lambda path, project: Bundle()
+    monkeypatch.setattr("benchmarks.saved_judging.load_evidence_bundle", loader)
+    monkeypatch.setattr(build_report_module, "load_evidence_bundle", loader)
+    return manifest
+
+
+@pytest.fixture
+def synthetic_live_snapshot():
+    config = replace(load_config().judge, enabled=True, url="https://judge.invalid/v1",
+                     model="synthetic-judge-model")
+
+    def make(run_inputs):
+        run = build_run_result(*run_inputs)
+        run["judge_config"].update(
+            enabled=config.enabled, url=config.url, model=config.model,
+            temperature=config.temperature, timeout_seconds=config.timeout_seconds,
+            max_transport_retries=config.max_transport_retries,
+        )
+        return config, run
+
+    return make
 
 
 def _judge(path, inputs, evaluator, config=None, manifest_path=None):
@@ -46,7 +113,7 @@ def test_fixture_sidecar_is_write_once_and_preserves_run_bytes(inputs, tmp_path)
     run_path.write_bytes(raw)
     evaluator = Scripted()
     evidence = _judge(run_path, inputs, evaluator)
-    assert evidence["schema_version"] == 1 and evidence["matcher_version"] == 3
+    assert evidence["schema_version"] == 1 and evidence["matcher_version"] == MATCHER_VERSION
     assert evidence["mode"] == "fixture"
     assert evidence["run_sha256"] == hashlib.sha256(raw).hexdigest()
     assert evidence["run_id"] == "stage3"
@@ -193,3 +260,166 @@ def test_v2_required_evidence_is_checked_per_card_not_by_aggregate_availability(
     assert "required_graph_missing" in review_reasons(unresolved, cards, evidence)
     matched_other = SimpleNamespace(requires_human_review=False, matched_issue_id=other.id)
     assert "required_graph_missing" not in review_reasons(matched_other, cards, evidence)
+
+
+def test_live_requires_explicit_flag(capsys):
+    assert main(["judge", "--config-dir", "unused", "--run", "unused", "--project-dir", "unused",
+                 "--manifest", "unused", "--output", "unused"]) != 0
+    captured = capsys.readouterr()
+    assert captured.out == ""
+    assert captured.err == "saved_judging: live judging failed\n"
+
+
+def test_cli_unknown_arguments_are_not_echoed(capsys):
+    assert main(["--unknown", "secret-argument"]) == 2
+    captured = capsys.readouterr()
+    assert captured.out == ""
+    assert captured.err == "saved_judging: live judging failed\n"
+    assert "secret-argument" not in captured.err
+
+
+def test_live_preflights_then_uses_lifecycle_and_writes_sanitized_v2(
+        inputs, tmp_path, verified_test_bundle, synthetic_live_snapshot):
+    oracle, effective, envelope, telemetry = inputs
+    issue = dict(
+        envelope.llm_analysis["issues"][0],
+        title="Циклическая зависимость между пакетами package_a и package_b",
+        description=("Модули ссылаются друг на друга встречными импортами: "
+                     "package_a/service.py импортирует package_b.repository, а "
+                     "package_b/repository.py импортирует package_a.service."),
+        location="package_a/service.py; package_b/repository.py",
+        evidence=("package_a/service.py: `from package_b import repository`; "
+                  "package_b/repository.py: `from package_a import service`, "
+                  "`return service.load_item(item_id)`."),
+    )
+    envelope = replace(envelope, llm_analysis=dict(
+        issues=[issue, envelope.llm_analysis["issues"][1]], strengths=[]))
+    inputs = oracle, effective, envelope, telemetry
+    config, run = synthetic_live_snapshot(inputs)
+    run_path = tmp_path / "run.json"
+    raw = json.dumps(run).encode()
+    run_path.write_bytes(raw)
+    manifest = verified_test_bundle
+    output = tmp_path / "live.json"
+    events = []
+    factory = lambda config: ScriptedLiveClient(config, events)
+
+    result = asyncio.run(judge_saved_run_live(
+        run_path, oracle.project_dir, effective=effective, config=config,
+        manifest_path=manifest, output_path=output, client_factory=factory))
+
+    assert events == ["connect", "close"]
+    assert result["schema_version"] == 2 and result["mode"] == "live"
+    assert result["evidence_binding"]
+    assert [finding["expected_issue_ids"] for finding in result["findings"]] == [
+        ["ISSUE-001"], [],
+    ]
+    assert result["judge_config"] == json.loads(raw)["judge_config"]
+    assert "api_key_env" not in result["judge_config"]
+    assert json.loads(output.read_text(encoding="utf-8")) == result
+    encoded = output.read_text(encoding="utf-8")
+    assert not any(value in encoded for value in ("never persist me", "private-model", "private-id", "total_tokens"))
+    completed = result["findings"][0]["evaluations"][0]
+    assert set(completed) == {"finding_index", "evaluation_repeat", "status", "result",
+                              "unsupported_claim_count"}
+    assert completed["unsupported_claim_count"] == 1
+    assert completed["result"]["unsupported_claims"] == []
+    slot = {key: json.loads(raw)[key] for key in (
+        "project_id", "project_version", "project_sha256", "configuration_id",
+        "configuration_sha256", "repeat",
+    )}
+    report = build_report(
+        {"schema_version": 1, "slots": [slot]}, [oracle], [run_path], [output],
+        manifests={envelope.run_id: manifest},
+    )
+    report_slot = report["configurations"][effective.configuration_id]["slots"][0]
+    assert report["mode"] == report["judge_origin"] == "live"
+    assert report_slot["judge_origin"] == "live"
+    assert report_slot["run_sha256"] == hashlib.sha256(raw).hexdigest()
+    assert run_path.read_bytes() == raw
+
+
+@pytest.mark.parametrize("problem", ["output", "temperature_drift", "model_drift",
+                                      "missing_snapshot_field", "disabled"])
+def test_live_preflight_fails_before_connect(
+        inputs, tmp_path, problem, verified_test_bundle, synthetic_live_snapshot):
+    oracle, effective, envelope, telemetry = inputs
+    config, run = synthetic_live_snapshot(inputs)
+    if problem == "temperature_drift":
+        run["judge_config"]["temperature"] += .1
+    elif problem == "model_drift":
+        run["judge_config"]["model"] += "-other"
+    elif problem == "missing_snapshot_field":
+        del run["judge_config"]["model"]
+    run_path = tmp_path / "run.json"
+    run_path.write_text(json.dumps(run), encoding="utf-8")
+    output = tmp_path / "live.json"
+    if problem == "output":
+        output.write_text("keep", encoding="utf-8")
+    manifest = verified_test_bundle
+    events = []
+    if problem == "disabled":
+        config = replace(config, enabled=False)
+    expected = (
+        "invalid Stage 3 run_result"
+        if problem == "missing_snapshot_field"
+        else "exact judge configuration snapshot"
+        if problem in {"temperature_drift", "model_drift"}
+        else None
+    )
+    with pytest.raises((ValueError, FileExistsError, FileNotFoundError), match=expected):
+        asyncio.run(judge_saved_run_live(
+            run_path, oracle.project_dir, effective=effective, config=config,
+            manifest_path=manifest, output_path=output,
+            client_factory=lambda config: ScriptedLiveClient(config, events)))
+    assert events == []
+
+
+def test_live_preflight_rejects_actual_missing_manifest(
+        inputs, tmp_path, synthetic_live_snapshot):
+    oracle, effective, _, _ = inputs
+    config, run = synthetic_live_snapshot(inputs)
+    run_path = tmp_path / "run.json"
+    run_path.write_text(json.dumps(run), encoding="utf-8")
+    events = []
+
+    with pytest.raises(FileNotFoundError):
+        asyncio.run(judge_saved_run_live(
+            run_path, oracle.project_dir, effective=effective, config=config,
+            manifest_path=tmp_path / "missing-manifest.json",
+            output_path=tmp_path / "live.json",
+            client_factory=lambda client_config: ScriptedLiveClient(client_config, events)))
+    assert events == []
+
+
+def test_live_prepares_every_findings_evidence_before_creating_client(
+        inputs, tmp_path, monkeypatch, synthetic_live_snapshot):
+    oracle, effective, envelope, telemetry = inputs
+    config, run = synthetic_live_snapshot(inputs)
+    run_path = tmp_path / "run.json"
+    run_path.write_text(json.dumps(run), encoding="utf-8")
+    output = tmp_path / "live.json"
+    events = []
+
+    class LateFailureBundle:
+        binding = {"fixture": "verified"}
+
+        def __init__(self):
+            self.calls = 0
+
+        def select_for_judging(self, cards):
+            self.calls += 1
+            if self.calls == 2:
+                raise ValueError("late extraction failure")
+            return {"graph": {"status": "missing", "reason": "fixture"},
+                    "metrics": {"status": "missing", "reason": "fixture"}}
+
+    monkeypatch.setattr("benchmarks.saved_judging.load_evidence_bundle",
+                        lambda path, project: LateFailureBundle())
+    with pytest.raises(ValueError, match="late extraction failure"):
+        asyncio.run(judge_saved_run_live(
+            run_path, oracle.project_dir, effective=effective, config=config,
+            manifest_path=tmp_path / "verified-manifest.json", output_path=output,
+            client_factory=lambda config: ScriptedLiveClient(config, events)))
+    assert events == []
+    assert not output.exists()

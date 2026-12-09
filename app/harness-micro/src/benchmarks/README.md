@@ -215,12 +215,14 @@ $env:BENCHMARK_ACCEPT_STAGE2_EXPORTS = '1'
   проверяется для каждой карточки; если их нет, находка остаётся в очереди
   ревью и не входит в оценённую выборку. Без manifest сохраняется режим v1.
 - `run_result.json` сохраняет кандидатов matcher v1. Новые `judge_evidence`
-  используют v3; отчёт воспроизводит также исторические v1 и v2. Для
+  используют v4; отчёт воспроизводит также исторические v1–v3. Для
   двухфайлового цикла v3 ищет основное утверждение о цикле в заголовке или
   начале описания и требует оба точных пути и указание на импорт в `evidence`.
   Совпадение путей само по себе недостаточно. Два пути в одном `location`
   могут дать кандидата, но `invalid_location` сохраняется. Кандидат не
   подтверждает ни находку, ни доступность независимого графового свидетельства.
+  v4 дополнительно распознаёт два точных пути через `;` при наличии обоих
+  встречных Python-импортов и основного утверждения о цикле.
 - `calibration.load_calibration_corpus()` загружает 20 примеров с черновой
   эталонной разметкой. Это материал для проверки, не результаты человеческой
   верификации или калибровки модели.
@@ -254,9 +256,43 @@ $env:BENCHMARK_ACCEPT_STAGE2_EXPORTS = '1'
   совпадение ID, для отрицательных — верный отказ и ложное принятие.
   Неразрешённые кейсы остаются в знаменателях; `exact_pair` не меняется.
 - Для MVP можно начать сбор технического baseline без приёмки полной rubric.
-  `benchmarks run --live` запускает только анализатор; готового CLI для
-  оценки сохранённого baseline реальным судьёй пока нет. Не подменяйте такие
-  оценки сценарными и не выбирайте конфигурацию автоматически по прежнему Q.
+  `benchmarks run --live` запускает только анализатор; сохранённый ответ
+  оценивается отдельной командой. Не подменяйте live-оценки сценарными и не
+  выбирайте конфигурацию автоматически по прежнему Q.
+
+### Первая сквозная проверка baseline
+
+Из `app/harness-micro/src`, с `BENCHMARK_JUDGE_API_KEY` в окружении и теми же
+настройками судьи, которые сохранены в `run_result.json`:
+
+```powershell
+$id = 'mvp-baseline-import-cycle-9478ec59'
+$dir = "benchmarks/runs/$id"
+$manifest = 'benchmarks/producer_exports/import_cycle/manifest.json'
+& ../.venv/Scripts/python.exe -B -m benchmarks.saved_judging judge --live `
+  --config-dir benchmarks/configs --run "$dir/run_result.json" `
+  --project-dir benchmarks/projects/import_cycle --manifest $manifest `
+  --output "$dir/judge_evidence.json"
+```
+
+После успешной публикации sidecar соберите отчёт офлайн:
+
+```powershell
+& ../.venv/Scripts/python.exe -B -m benchmarks.reports.build_report `
+  --config-dir benchmarks/configs --projects-root benchmarks/projects --baseline-only `
+  --run "$dir/run_result.json" --judge "$dir/judge_evidence.json" --manifest $id $manifest `
+  --output benchmarks/runs/mvp-baseline-first-report.json
+```
+
+Выходные файлы не перезаписываются. Проверяйте `reviewer_queue`,
+`mvp_detection` и `technical` отдельно: публикация sidecar не гарантирует, что
+судья разрешил все замечания. Затем повторите цепочку для одного технически
+успешного `clean_project` и добавьте его к отчёту отдельными `--run`, `--judge`
+и `--manifest RUN_ID PATH`. Для чистого проекта без замечаний запросов к судье
+не будет. CLI не смешивает `fixture` и `live`; пропущенные слоты видны, но не
+считаются неуспешными запусками. `--baseline-only` ограничивает план 30 слотами;
+без него отчет включает и однофакторные варианты. Судья по-прежнему
+`uncalibrated`, поэтому отчёт не выбирает production-конфигурацию.
 
 ### Калибровка реального судьи пользователем
 
