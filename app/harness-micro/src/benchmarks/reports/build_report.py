@@ -185,7 +185,7 @@ def _evidence(value, scope: dict, location: str | None, replayed: dict | None = 
 
 
 def _judgments(artifact: dict, run: dict, candidates: list[list[str]],
-                 oracle: ProjectOracle, bundle=None) -> tuple[list[dict] | None, list[dict]]:
+                 oracle: ProjectOracle, bundle=None) -> tuple[list[dict], list[dict]]:
     matcher_version = artifact.get("matcher_version", LEGACY_MATCHER_VERSION)
     if type(matcher_version) is not int or matcher_version not in (
             LEGACY_MATCHER_VERSION, FALLBACK_MATCHER_VERSION, MATCHER_VERSION):
@@ -243,7 +243,7 @@ def _judgments(artifact: dict, run: dict, candidates: list[list[str]],
                                                               or 2 * sum(votes) > len(votes))))
     if not _same(artifact.get("reviewer_queue"), queue):
         raise ValueError("reviewer_queue does not match derived review reasons")
-    return (None if queue else rows), queue
+    return rows, queue
 
 
 def _ratio(numerator: int | float, denominator: int):
@@ -252,6 +252,27 @@ def _ratio(numerator: int | float, denominator: int):
 
 def _hits(rows: list[dict]) -> set[str]:
     return {row["matched_issue_id"] for row in rows if row["verdict"] == "confirmed"}
+
+
+def _mvp_row() -> dict:
+    return dict(eligible=0, detected=0, unresolved=0, missing_judge=0, not_detected=0)
+
+
+def _finish_mvp(row: dict) -> None:
+    row["detection_rate"] = _ratio(row["detected"], row["eligible"])
+
+
+def _mvp_outcome(issue_id: str, candidates: list[list[str]], judged_run) -> str:
+    if judged_run is None:
+        return "missing_judge" if any(issue_id in ids for ids in candidates) else "not_detected"
+    rows, queue = judged_run
+    queued = {item["finding_index"] for item in queue}
+    if any(index not in queued and row["verdict"] in ("confirmed", "partial")
+           and row["matched_issue_id"] == issue_id for index, row in enumerate(rows)):
+        return "detected"
+    if any(issue_id in item["expected_issue_ids"] for item in queue):
+        return "unresolved"
+    return "not_detected"
 
 
 def _quality(cohort: list[tuple[dict, list[dict], bool]]) -> dict:
@@ -404,6 +425,17 @@ def build_report(
         detection = {project_id: {issue: dict(assessed_runs=0, detected_runs=0)
                                   for issue in oracles[project_id][1]}
                      for project_id in sorted({key[0] for key in keys})}
+        mvp_projects = {
+            project_id: dict(
+                summary=_mvp_row(),
+                issues={issue: _mvp_row() for issue in oracles[project_id][1]},
+            )
+            for project_id in sorted({key[0] for key in keys})
+        }
+        mvp_summary = _mvp_row()
+        clean_project = dict(eligible_runs=0, emitted_runs=0, emission_rate=None,
+                             judge_artifacts=0, fully_adjudicated_runs=0,
+                             adjudication_coverage=None, resolved_unsupported_runs=0)
         for key in keys:
             run = bound.get(key)
             status, state, identity, digest = None, "missing_run", None, None
@@ -417,9 +449,11 @@ def build_report(
                 state = "technical_nonpass"
                 if status == "passed":
                     judge_artifacts += identity in judged
-                    rows, queue = judged.get(identity, ([] if not candidates[key] else None, []))
+                    judged_run = judged.get(identity)
+                    rows, queue = judged_run if judged_run is not None else ([], [])
                     state = "missing_judge" if identity not in judged else "incomplete_judge"
-                    if rows is not None:
+                    assessed = not queue and (identity in judged or not candidates[key])
+                    if assessed:
                         observation = (oracles[key[0]][1], rows, key[0] == "clean_project")
                         cohort.append(observation)
                         state = "assessed"
@@ -430,12 +464,35 @@ def build_report(
                         run_q = _quality([observation])["q"]
                         if run_q is not None:
                             run_scores.append(run_q)
+                    if key[0] == "clean_project":
+                        clean_project["eligible_runs"] += 1
+                        clean_project["emitted_runs"] += bool(run["llm_analysis"]["issues"])
+                        clean_project["judge_artifacts"] += identity in judged
+                        clean_project["fully_adjudicated_runs"] += assessed
+                        queued = {item["finding_index"] for item in queue}
+                        clean_project["resolved_unsupported_runs"] += any(
+                            index not in queued and row["verdict"] == "unsupported"
+                            for index, row in enumerate(rows))
+                    for issue, issue_row in mvp_projects[key[0]]["issues"].items():
+                        outcome = _mvp_outcome(issue, candidates[key], judged_run)
+                        for aggregate in (issue_row, mvp_projects[key[0]]["summary"], mvp_summary):
+                            aggregate["eligible"] += 1
+                            aggregate[outcome] += 1
             coverage.append(dict(project_id=key[0], repeat=key[2], run_id=identity,
                                  run_sha256=digest, technical_status=status, quality_status=state,
                                  q=run_q, reviewer_queue=queue))
         for issues in detection.values():
             for counts in issues.values():
                 counts["detection_rate"] = _ratio(counts["detected_runs"], counts["assessed_runs"])
+        for project in mvp_projects.values():
+            _finish_mvp(project["summary"])
+            for issue in project["issues"].values():
+                _finish_mvp(issue)
+        _finish_mvp(mvp_summary)
+        clean_project["emission_rate"] = _ratio(clean_project["emitted_runs"],
+                                                clean_project["eligible_runs"])
+        clean_project["adjudication_coverage"] = _ratio(clean_project["fully_adjudicated_runs"],
+                                                        clean_project["eligible_runs"])
         passed = status_counts["passed"]
         configurations[name] = dict(
             configuration_sha256=configuration_hashes[name], slots=coverage,
@@ -447,6 +504,8 @@ def build_report(
                               coverage=_ratio(len(cohort), passed)),
             quality=_quality(cohort), analyzer_usage=_usage(observed),
             detection_by_issue=detection,
+            mvp_detection=dict(summary=mvp_summary, projects=mvp_projects,
+                               clean_project=clean_project),
             per_run_q=dict(scored_runs=len(run_scores), mean=_ratio(math.fsum(run_scores), len(run_scores)),
                            median=median(run_scores) if run_scores else None,
                            spread=max(run_scores) - min(run_scores) if run_scores else None),

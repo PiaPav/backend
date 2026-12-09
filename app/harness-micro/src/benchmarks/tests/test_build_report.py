@@ -40,7 +40,8 @@ def artifact(inputs):
 
 
 def _artifact(template, slot, decisions, *, status="passed", location=2, counts=(0, 0, 0),
-              partial=False, error_vote=False, required_graph=False, matcher_version=None):
+              partial=False, error_vote=False, error_vote_indices=(), required_graph=False,
+              matcher_version=None):
     identity = f'{slot["project_id"]}-{slot["configuration_id"]}-{slot["repeat"]}'
     candidates = [dict(finding_index=index, expected_issue_ids=[issue] if issue else [])
                   for index, (issue, _) in enumerate(decisions)]
@@ -65,7 +66,7 @@ def _artifact(template, slot, decisions, *, status="passed", location=2, counts=
                       severity_score=2, recommendation_score=2, confidence=1, unsupported_claims=[])
         evaluations = [dict(finding_index=index, evaluation_repeat=repeat, status="completed", result=dict(result),
                             unsupported_claim_count=n) for repeat, n in enumerate(counts, 1)]
-        if error_vote:
+        if error_vote or index in error_vote_indices:
             evaluations[0] = dict(finding_index=index, evaluation_repeat=1, status="judge_error",
                                   result=None, reason="fixture_evaluation_failed")
         decision = consensus(evaluations, run["judge_config"]["confidence_threshold"], len(counts))
@@ -298,3 +299,59 @@ def test_per_run_q_distribution_and_detection_across_repeats(artifact):
     assert group["detection_by_issue"]["defect"]["ISSUE-001"] == dict(
         assessed_runs=2, detected_runs=1, detection_rate=.5)
     assert group["per_run_q"] == dict(scored_runs=2, mean=.5, median=.5, spread=1)
+
+
+def test_mvp_detection_partial_deduplicates_and_keeps_legacy_queue_isolated(artifact):
+    defect = _project("defect", ("high", "low"))
+    slots = [_slot(defect, "baseline", repeat) for repeat in range(1, 3)]
+    partial_run, partial_judge, _ = artifact(
+        slots[0], [("ISSUE-001", 3), ("ISSUE-001", 3)], partial=True)
+    mixed_run, mixed_judge, _ = artifact(
+        slots[1], [("ISSUE-002", 3), ("ISSUE-001", 3), ("ISSUE-001", 3)],
+        error_vote_indices=(0, 1))
+    group = build_report(dict(schema_version=1, slots=slots), [defect],
+                         [partial_run, mixed_run], [partial_judge, mixed_judge])["configurations"]["baseline"]
+    issues = group["mvp_detection"]["projects"]["defect"]["issues"]
+    assert issues["ISSUE-001"] == dict(eligible=2, detected=2, unresolved=0,
+                                       missing_judge=0, not_detected=0, detection_rate=1)
+    assert issues["ISSUE-002"]["unresolved"] == 1
+    assert issues["ISSUE-002"]["not_detected"] == 1
+    assert group["slots"][1]["quality_status"] == "incomplete_judge"
+    assert group["adjudication"]["assessed"] == 1
+
+
+def test_mvp_detection_missing_sidecar_and_technical_denominator(artifact):
+    defect = _project("defect", ("high", "low"))
+    slots = [_slot(defect, "baseline", repeat) for repeat in range(1, 4)]
+    candidate, _, _ = artifact(slots[0], [("ISSUE-001", 3)])
+    empty, _, _ = artifact(slots[1], [])
+    failed, _, _ = artifact(slots[2], [], status="failed")
+    mvp = build_report(dict(schema_version=1, slots=slots), [defect],
+                       [candidate, empty, failed])["configurations"]["baseline"]["mvp_detection"]
+    assert mvp["summary"] == dict(eligible=4, detected=0, unresolved=0, missing_judge=1,
+                                  not_detected=3, detection_rate=0)
+
+
+def test_mvp_clean_project_reports_emission_and_adjudication_coverage(artifact):
+    clean = _project("clean_project")
+    slots = [_slot(clean, "baseline", repeat) for repeat in range(1, 4)]
+    emitted, unsupported, _ = artifact(slots[0], [(None, 3)])
+    missing_sidecar, _, _ = artifact(slots[1], [(None, 3)])
+    failed, _, _ = artifact(slots[2], [], status="infrastructure_error")
+    clean_stats = build_report(dict(schema_version=1, slots=slots), [clean],
+                               [emitted, missing_sidecar, failed], [unsupported])[
+                                   "configurations"]["baseline"]["mvp_detection"]["clean_project"]
+    assert clean_stats == dict(eligible_runs=2, emitted_runs=2, emission_rate=1,
+                               judge_artifacts=1, fully_adjudicated_runs=1,
+                               adjudication_coverage=.5, resolved_unsupported_runs=1)
+
+
+def test_mvp_clean_project_empty_run_without_sidecar_is_fully_adjudicated(artifact):
+    clean = _project("clean_project")
+    slot = _slot(clean, "baseline")
+    run, _, _ = artifact(slot, [])
+    clean_stats = build_report(dict(schema_version=1, slots=[slot]), [clean], [run])[
+        "configurations"]["baseline"]["mvp_detection"]["clean_project"]
+    assert clean_stats == dict(eligible_runs=1, emitted_runs=0, emission_rate=0,
+                               judge_artifacts=0, fully_adjudicated_runs=1,
+                               adjudication_coverage=1, resolved_unsupported_runs=0)

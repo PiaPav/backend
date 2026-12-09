@@ -239,11 +239,13 @@ def _summarize(documents: Sequence[Mapping[str, object]], selected: set[str] | N
     ids = ids if selected is None else ids & selected
     per_case: dict[str, object] = {}
     total = Counter()
+    group_calibration = Counter()
     confusion: dict[str, Counter[str]] = defaultdict(Counter)
     vote_status = Counter()
     invalid_reasons = Counter()
     for case_id in sorted(ids):
         counts = Counter()
+        calibration = Counter()
         case_confusion: dict[str, Counter[str]] = defaultdict(Counter)
         case_votes = Counter()
         case_invalid = Counter()
@@ -251,6 +253,29 @@ def _summarize(documents: Sequence[Mapping[str, object]], selected: set[str] | N
             row = rows[case_id]
             expected, observed = (_object(row[name], f"{case_id}.{name}") for name in ("expected", "consensus"))
             unresolved = observed.get("verdict") is None or observed.get("requires_human_review") is not False
+            expected_verdict = expected.get("verdict")
+            observed_verdict = observed.get("verdict")
+            if expected_verdict in ("confirmed", "partial"):
+                calibration["positive_denominator"] += 1
+                if unresolved:
+                    calibration["positive_unresolved"] += 1
+                elif (observed_verdict in ("confirmed", "partial")
+                      and observed.get("matched_issue_id") == expected.get("matched_issue_id")):
+                    calibration["positive_hits"] += 1
+                elif observed_verdict in ("confirmed", "partial"):
+                    calibration["positive_wrong_issue_id"] += 1
+                else:
+                    calibration["positive_other_resolved"] += 1
+            elif expected_verdict == "unsupported":
+                calibration["negative_denominator"] += 1
+                if unresolved:
+                    calibration["negative_unresolved"] += 1
+                elif observed_verdict == "unsupported" and observed.get("matched_issue_id") is None:
+                    calibration["negative_rejected"] += 1
+                elif observed_verdict in ("confirmed", "partial"):
+                    calibration["negative_false_acceptance"] += 1
+                else:
+                    calibration["negative_other_resolved"] += 1
             expected_key = str(expected.get("verdict"))
             observed_key = "unresolved" if unresolved else str(observed.get("verdict"))
             confusion[expected_key][observed_key] += 1
@@ -273,28 +298,62 @@ def _summarize(documents: Sequence[Mapping[str, object]], selected: set[str] | N
                     case_invalid[reason] += 1
         counts["resolved"] = counts["attempted"] - counts["unresolved"]
         total.update(counts)
-        per_case[case_id] = _metric_block(counts, case_confusion, case_votes, case_invalid)
+        per_case[case_id] = _metric_block(
+            counts, case_confusion, case_votes, case_invalid, calibration)
+        group_calibration.update(calibration)
     return {
-        **_metric_block(total, confusion, vote_status, invalid_reasons),
+        **_metric_block(total, confusion, vote_status, invalid_reasons, group_calibration),
         "case_ids": sorted(ids), "per_case": per_case,
     }
 
 
 def _metric_block(counts: Counter, confusion: Mapping[str, Counter[str]],
-                  vote_status: Counter, invalid_reasons: Counter) -> dict[str, object]:
+                  vote_status: Counter, invalid_reasons: Counter,
+                  calibration: Counter) -> dict[str, object]:
     attempted, resolved, matches = counts["attempted"], counts["resolved"], counts["exact_matches"]
     return {
         "counts": dict(sorted(counts.items())),
         "exact_pair": {"matches": matches, "denominator": attempted,
                        "rate": matches / attempted if attempted else None},
         "exact_pair_resolved": {"matches": matches, "denominator": resolved,
-                                "rate": matches / resolved if resolved else None},
+                                 "rate": matches / resolved if resolved else None},
+        "mvp_calibration": _calibration_metric(calibration),
         "confusion_expected_to_observed": {
             key: dict(sorted(value.items())) for key, value in sorted(confusion.items())
         },
         "votes": {"status_counts": dict(sorted(vote_status.items())),
                   "invalid_reason_counts": dict(sorted(invalid_reasons.items())),
                   "total": sum(vote_status.values())},
+    }
+
+
+def _calibration_metric(counts: Counter) -> dict[str, object]:
+    positive = counts["positive_denominator"]
+    negative = counts["negative_denominator"]
+    recognized = counts["positive_hits"] + counts["negative_rejected"]
+    denominator = positive + negative
+    return {
+        "positive": {
+            "denominator": positive,
+            "hits": counts["positive_hits"],
+            "misses": (positive - counts["positive_hits"] - counts["positive_unresolved"]),
+            "wrong_issue_id": counts["positive_wrong_issue_id"],
+            "other_resolved": counts["positive_other_resolved"],
+            "unresolved": counts["positive_unresolved"],
+            "recognition_rate": counts["positive_hits"] / positive if positive else None,
+            "null_rate": counts["positive_unresolved"] / positive if positive else None,
+        },
+        "negative": {
+            "denominator": negative,
+            "rejected": counts["negative_rejected"],
+            "false_acceptance": counts["negative_false_acceptance"],
+            "other_resolved": counts["negative_other_resolved"],
+            "unresolved": counts["negative_unresolved"],
+            "rejection_rate": counts["negative_rejected"] / negative if negative else None,
+            "null_rate": counts["negative_unresolved"] / negative if negative else None,
+        },
+        "recognition": {"matches": recognized, "denominator": denominator,
+                        "rate": recognized / denominator if denominator else None},
     }
 
 
@@ -377,7 +436,12 @@ def build_calibration_report(baseline: Sequence[str | Path], candidate: Sequence
                                "case_repeats": candidate_summary["counts"]["attempted"],
                                **candidate_summary}
         b, c = baseline_summary["exact_pair"], candidate_summary["exact_pair"]
-        result["comparison"] = {"exact_pair_rate_delta": c["rate"] - b["rate"]}  # type: ignore[operator,index]
+        br = baseline_summary["mvp_calibration"]["recognition"]["rate"]  # type: ignore[index]
+        cr = candidate_summary["mvp_calibration"]["recognition"]["rate"]  # type: ignore[index]
+        result["comparison"] = {
+            "exact_pair_rate_delta": c["rate"] - b["rate"],  # type: ignore[operator,index]
+            "mvp_recognition_rate_delta": None if br is None or cr is None else cr - br,
+        }
     return result
 
 

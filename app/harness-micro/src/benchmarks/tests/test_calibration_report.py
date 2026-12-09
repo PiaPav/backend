@@ -59,6 +59,43 @@ def _write(path, value):
     return path
 
 
+def _observe(report, case_id, verdict, issue_id=None, *, unresolved=False):
+    row = next(case for case in report["cases"] if case["case_id"] == case_id)
+    row["consensus"] = {
+        "verdict": None if unresolved else verdict,
+        "matched_issue_id": None if unresolved else issue_id,
+        "requires_human_review": unresolved,
+    }
+    row["envelopes"][0] = {
+        "status": "judge_error" if unresolved else "completed",
+        "result": None if unresolved else {"verdict": verdict, "matched_issue_id": issue_id},
+        "error": {"type": "invalid_json"} if unresolved else None,
+    }
+    resolved = sum(not case["consensus"]["requires_human_review"] for case in report["cases"])
+    matches = sum(
+        not case["consensus"]["requires_human_review"]
+        and tuple(case["consensus"][key] for key in ("verdict", "matched_issue_id"))
+        == tuple(case["expected"][key] for key in ("verdict", "matched_issue_id"))
+        for case in report["cases"]
+    )
+    statuses = {}
+    for case in report["cases"]:
+        status = case["envelopes"][0]["status"]
+        statuses[status] = statuses.get(status, 0) + 1
+    attempted = len(report["cases"])
+    report["agreement"] = {
+        "attempted_cases": attempted, "resolved_without_review": resolved,
+        "unresolved": attempted - resolved, "technical_status_counts": statuses,
+        "exact_verdict_and_issue_id": {
+            "matches": matches, "denominator": attempted, "rate": matches / attempted},
+    }
+    report["diagnostics"] = {
+        "technical_status_counts": statuses,
+        "cases_requiring_human_review": attempted - resolved,
+    }
+    return report
+
+
 def test_summary_keeps_unresolved_out_of_exact_errors_and_sanitizes_errors(tmp_path):
     good = _write(tmp_path / "good.json", _report())
     invalid = _write(tmp_path / "invalid.json", _report(error="invalid_json"))
@@ -69,6 +106,53 @@ def test_summary_keeps_unresolved_out_of_exact_errors_and_sanitizes_errors(tmp_p
     assert baseline["exact_pair_resolved"] == {"matches": 1, "denominator": 1, "rate": 1.0}
     assert baseline["votes"]["invalid_reason_counts"] == {"invalid_json": 1}
     assert "secret" not in render_json(report)
+
+
+def test_mvp_positive_recognition_counts_partial_wrong_real_issue_and_unresolved(tmp_path):
+    hit = _observe(_report(), "tags-correct", "partial", "ISSUE-001")
+    wrong = _observe(_report(), "tags-correct", "confirmed", "ISSUE-002")
+    unresolved = _observe(_report(), "tags-correct", None, unresolved=True)
+    report = build_calibration_report([
+        _write(tmp_path / "hit.json", hit),
+        _write(tmp_path / "wrong.json", wrong),
+        _write(tmp_path / "unresolved.json", unresolved),
+    ])
+    metric = report["baseline"]["mvp_calibration"]
+    assert metric["positive"] == {
+        "denominator": 3, "hits": 1, "misses": 1, "wrong_issue_id": 1,
+        "other_resolved": 0, "unresolved": 1, "recognition_rate": 1 / 3,
+        "null_rate": 1 / 3,
+    }
+    assert report["baseline"]["per_case"]["tags-correct"]["mvp_calibration"] == metric
+
+
+def test_mvp_negative_metric_separates_rejection_acceptance_other_and_null(tmp_path):
+    ids = tuple(case["id"] for case in load_acceptance_control()["cases"])
+    value = _report(ids, role="acceptance_control")
+    _observe(value, "control-parse-unsupported", "unsupported")
+    _observe(value, "control-checkout-unsupported", "confirmed", "ISSUE-001")
+    _observe(value, "control-desk-unsupported", "novel")
+    unresolved = _report(ids, role="acceptance_control")
+    _observe(unresolved, "control-parse-unsupported", None, unresolved=True)
+    report = build_calibration_report([
+        _write(tmp_path / "negative.json", value),
+        _write(tmp_path / "negative-unresolved.json", unresolved),
+    ])
+    negative = report["baseline"]["mvp_calibration"]["negative"]
+    assert negative == {
+        "denominator": 6, "rejected": 3, "false_acceptance": 1,
+        "other_resolved": 1, "unresolved": 1, "rejection_rate": .5,
+        "null_rate": 1 / 6,
+    }
+
+
+def test_mvp_comparison_reports_recognition_delta(tmp_path):
+    baseline = _observe(_report(), "tags-correct", None, unresolved=True)
+    candidate = _observe(_report(rubric="b" * 64), "tags-correct", "confirmed", "ISSUE-001")
+    report = build_calibration_report(
+        [_write(tmp_path / "baseline.json", baseline)],
+        [_write(tmp_path / "candidate.json", candidate)])
+    assert report["comparison"]["mvp_recognition_rate_delta"] == 1
 
 
 def test_targeted_filters_full_baseline_and_compares_same_eight_ids(tmp_path):
