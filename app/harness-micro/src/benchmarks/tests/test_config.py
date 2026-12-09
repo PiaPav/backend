@@ -23,7 +23,10 @@ def test_load_config_defaults() -> None:
     assert config.baseline.configuration_version == "1.0.0"
     assert config.variants.variants_version == "1.0.0"
     assert config.models.models_version == "1.0.0"
-    assert config.judge.judge_config_version == "1.0.0"
+    assert config.judge.judge_config_version == "1.1.0"
+    assert config.judge.prompt.version == "0.2.0"
+    assert config.judge.prompt.calibration_status == "uncalibrated"
+    assert config.judge.prompt.sha256 == "368de67818ed99aefa3f5f83e7b7dd4c5107c047631698e2064fdabae56f09ec"
     assert isinstance(config.variants.contexts, MappingProxyType)
     assert isinstance(config.variants.toolsets, MappingProxyType)
     assert isinstance(config.models.models, MappingProxyType)
@@ -110,14 +113,23 @@ def test_rejects_variant_tool_budget_above_baseline_ceiling(tmp_path: Path) -> N
         load_config(configs, SOURCE_ROOT)
 
 
-def test_enabled_judge_requires_non_empty_url_and_model(tmp_path: Path) -> None:
+@pytest.mark.parametrize("missing_field", ["url", "model"])
+def test_enabled_judge_requires_non_empty_url_and_model(tmp_path: Path, missing_field: str) -> None:
     configs = _copied_configs(tmp_path)
     path = configs / "judge.yml"
     document = yaml.safe_load(path.read_text(encoding="utf-8"))
-    document["judge"]["enabled"] = True
+    document["judge"].update({
+        "enabled": True,
+        "url": "https://judge.example/v1",
+        "model": "judge-model",
+    })
+    document["judge"][missing_field] = None
     path.write_text(yaml.safe_dump(document), encoding="utf-8")
 
-    with pytest.raises(ValueError, match="judge.*url|url.*model"):
+    with pytest.raises(
+        ValueError,
+        match=r"^judge\.url and judge\.model must be non-empty strings when judge is enabled$",
+    ):
         load_config(configs, SOURCE_ROOT)
 
 

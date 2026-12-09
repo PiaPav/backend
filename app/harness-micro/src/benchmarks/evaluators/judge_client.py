@@ -155,13 +155,23 @@ class LLMJudgeClient:
     def _parse_response(self, raw: Mapping[str, Any], started: float, retries: int) -> JudgeTechnicalResult:
         try:
             content = raw["choices"][0]["message"]["content"]
-            decision = json.loads(content, parse_constant=_reject_json_constant)
-            self._validator.validate(decision)  # type: ignore[union-attr]
             response_id = raw["id"]
-            if not isinstance(response_id, str) or not response_id:
-                raise ValueError("missing response id")
-        except (KeyError, IndexError, TypeError, ValueError, json.JSONDecodeError, jsonschema.ValidationError) as exc:
-            return self._failure("judge_error", "invalid_judge_response", type(exc).__name__, started, retries)
+            if not isinstance(content, str) or not isinstance(response_id, str) or not response_id:
+                raise _ProviderResponseShapeError
+        except (KeyError, IndexError, TypeError, _ProviderResponseShapeError):
+            return self._failure("judge_error", "provider_response_shape", "Provider response has an invalid shape.", started, retries)
+        try:
+            decision = json.loads(
+                content,
+                parse_constant=_reject_json_constant,
+                object_pairs_hook=_reject_duplicate_keys,
+            )
+        except (json.JSONDecodeError, ValueError):
+            return self._failure("judge_error", "invalid_json", "Judge content is not strict JSON.", started, retries)
+        try:
+            self._validator.validate(decision)  # type: ignore[union-attr]
+        except jsonschema.ValidationError:
+            return self._failure("judge_error", "schema_violation", "Judge content violates the result schema.", started, retries)
         return JudgeTechnicalResult("completed", decision, None, self._config.model, response_id, _normalize_usage(raw.get("usage")), time.monotonic() - started, retries)
 
     def _failure(self, status: Literal["judge_error", "infrastructure_error"], kind: str, message: str, started: float, retries: int) -> JudgeTechnicalResult:
@@ -189,4 +199,17 @@ def _normalize_usage(value: object) -> dict[str, object]:
 
 
 def _reject_json_constant(value: str) -> object:
-    raise ValueError(f"invalid JSON constant: {value}")
+    raise ValueError("non-standard JSON constant")
+
+
+class _ProviderResponseShapeError(ValueError):
+    """Internal marker whose details must never enter persisted diagnostics."""
+
+
+def _reject_duplicate_keys(pairs: list[tuple[str, object]]) -> dict[str, object]:
+    result: dict[str, object] = {}
+    for key, value in pairs:
+        if key in result:
+            raise ValueError("duplicate JSON key")
+        result[key] = value
+    return result

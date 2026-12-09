@@ -3,7 +3,8 @@ from copy import deepcopy
 
 import pytest
 
-from benchmarks.calibration import load_calibration_corpus, validate_calibration_corpus
+from benchmarks.calibration import (load_acceptance_control, load_calibration_corpus,
+                                    validate_calibration_corpus)
 
 
 @pytest.fixture(scope="module")
@@ -17,6 +18,15 @@ def test_bundled_corpus(corpus):
         "correct": 5, "partial": 5, "false": 5, "exaggerated": 5,
     }
     assert len({case["id"] for case in corpus["cases"]}) == 20
+
+
+def test_acceptance_control_is_separate_balanced_and_draft():
+    control = load_acceptance_control()
+    assert Counter(case["label"] for case in control["cases"]) == {
+        "confirmed": 3, "partial": 3, "unsupported": 3,
+    }
+    assert all(case["id"].startswith("control-") for case in control["cases"])
+    assert control["status"] == "authored_unreviewed_uncalibrated"
 
 
 @pytest.mark.parametrize(("section", "field", "value", "error"), [
@@ -43,7 +53,7 @@ def test_rejects_invalid_cases(corpus, section, field, value, error):
 def test_rejects_duplicate_and_missing_cases(corpus):
     invalid = deepcopy(corpus)
     removed = invalid["cases"].pop()
-    with pytest.raises(ValueError, match="at least five cases per label"):
+    with pytest.raises(ValueError, match="expected at least 5 cases per required label"):
         validate_calibration_corpus(invalid)
     invalid["cases"].extend([removed, removed])
     with pytest.raises(ValueError, match="duplicate case id"):

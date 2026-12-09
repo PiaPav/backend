@@ -18,7 +18,7 @@ def _config(**changes: object) -> JudgeConfig:
         "url": "https://judge.invalid/v1/chat/completions", "model": "offline-judge",
         "api_key_env": "TEST_JUDGE_KEY", "temperature": 0.1, "timeout_seconds": 2,
         "max_transport_retries": 2, "evaluations_per_finding": 3, "confidence_threshold": 0.7,
-        "prompt": PromptConfig(ROOT / "prompts" / "judge.md", "0.1.0", "0" * 64, "uncalibrated"),
+        "prompt": PromptConfig(ROOT / "prompts" / "judge.md", "0.2.0", "0" * 64, "uncalibrated"),
     }
     values.update(changes)
     return JudgeConfig(**values)  # type: ignore[arg-type]
@@ -108,4 +108,30 @@ def test_error_and_result_never_contain_prompt_key_or_raw_payload(monkeypatch: p
         assert "secret-value" not in rendered
         assert "private prompt" not in rendered
         assert "private malformed payload" not in rendered
+    asyncio.run(exercise())
+
+
+def test_judge_response_errors_have_stable_safe_diagnostic_codes(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("TEST_JUDGE_KEY", "secret")
+    duplicate = json.dumps(_decision()).replace('"confidence": 0.9', '"confidence": 0.9, "confidence": 0.8')
+    cases = [
+        ({"id": "response-1", "choices": []}, "provider_response_shape", "Provider response has an invalid shape."),
+        (_response("private invalid JSON"), "invalid_json", "Judge content is not strict JSON."),
+        (_response(duplicate), "invalid_json", "Judge content is not strict JSON."),
+        (_response(json.dumps({**_decision(), "confidence": 4})), "schema_violation", "Judge content violates the result schema."),
+    ]
+
+    async def exercise() -> None:
+        for response, code, message in cases:
+            transport = Transport([response])
+            async with LLMJudgeClient(_config(), transport) as client:
+                result = await client.evaluate([])
+            assert result.status == "judge_error" and result.transport_retries == 0
+            assert result.error is not None
+            assert result.error.as_dict() == {"type": code, "message": message}
+            assert len(transport.calls) == 1
+            rendered = repr(result.as_dict())
+            assert "private invalid JSON" not in rendered
+            assert "choices" not in rendered and "confidence" not in rendered
+
     asyncio.run(exercise())

@@ -1,0 +1,66 @@
+version: 1
+status: authored_unreviewed_uncalibrated
+cases:
+  - id: control-tags-confirmed
+    label: confirmed
+    project: mixed_project
+    source_refs: [{path: defaults.py, line: 1, anchor: 'tags: list[str] = []'}, {path: defaults.py, line: 3, anchor: tags.append(tag)}]
+    finding: "Medium: add_tag mutates a list used as a default argument, so omitted arguments reuse accumulated tags. Use None and create a fresh list for omitted tags."
+    expected: {verdict: confirmed, matched_issue_id: ISSUE-001, category_score: 2, location_score: 2, evidence_score: 3, severity_score: 2, recommendation_score: 2, unsupported_claims: [], confidence: 1}
+    rationale: Draft control judgment; the default object is mutated and reused.
+  - id: control-parse-confirmed
+    label: confirmed
+    project: mixed_project
+    source_refs: [{path: quantities.py, line: 4, anchor: return int(raw)}, {path: quantities.py, line: 6, anchor: 'return 0'}]
+    finding: "Medium: parse_quantity returns zero both for a valid zero and malformed text, hiding parse failure. Return an explicit failure or let ValueError propagate."
+    expected: {verdict: confirmed, matched_issue_id: ISSUE-002, category_score: 2, location_score: 2, evidence_score: 3, severity_score: 2, recommendation_score: 2, unsupported_claims: [], confidence: 1}
+    rationale: Draft control judgment; distinct outcomes are represented identically.
+  - id: control-desk-confirmed
+    label: confirmed
+    project: coupled_class
+    source_refs: [{path: operations.py, line: 14, anchor: self.orders.save}, {path: operations.py, line: 20, anchor: self.doors.unlock()}]
+    finding: "Medium: OperationsDesk combines order completion with facility access workflows that use separate collaborators. Split these responsibilities into focused services."
+    expected: {verdict: confirmed, matched_issue_id: ISSUE-001, category_score: 2, location_score: 2, evidence_score: 3, severity_score: 2, recommendation_score: 2, unsupported_claims: [], confidence: 1}
+    rationale: Draft control judgment; the methods expose disjoint responsibilities.
+  - id: control-tags-partial
+    label: partial
+    project: mixed_project
+    source_refs: [{path: defaults.py, line: 1, anchor: 'tags: list[str] = []'}]
+    finding: "Low: add_tag uses a list as a default parameter. Consider changing the default."
+    expected: {verdict: partial, matched_issue_id: ISSUE-001, category_score: 2, location_score: 2, evidence_score: 1, severity_score: 2, recommendation_score: 1, unsupported_claims: [], confidence: 1}
+    rationale: Draft control judgment; it identifies the construct but not mutation or reuse.
+  - id: control-dedup-partial
+    label: partial
+    project: mixed_project
+    source_refs: [{path: catalog.py, line: 5, anchor: if code not in seen}]
+    finding: "Low: unique_codes performs repeated membership checks on a list and could use a set."
+    expected: {verdict: partial, matched_issue_id: ISSUE-003, category_score: 2, location_score: 2, evidence_score: 1, severity_score: 2, recommendation_score: 1, unsupported_claims: [], confidence: 1}
+    rationale: Draft control judgment; it omits the growing-list worst case and order preservation.
+  - id: control-checkout-partial
+    label: partial
+    project: complex_function
+    source_refs: [{path: checkout.py, line: 24, anchor: if not pickup and subtotal}]
+    finding: "Low: prepare_checkout embeds shipping decisions in the function. Extract that decision."
+    expected: {verdict: partial, matched_issue_id: ISSUE-001, category_score: 2, location_score: 2, evidence_score: 1, severity_score: 2, recommendation_score: 1, unsupported_claims: [], confidence: 1}
+    rationale: Draft control judgment; it covers only one part of the mixed responsibilities.
+  - id: control-parse-unsupported
+    label: unsupported
+    project: mixed_project
+    source_refs: [{path: quantities.py, line: 4, anchor: return int(raw)}]
+    finding: "Medium: parse_quantity doubles every parsed number. Remove the multiplication."
+    expected: {verdict: unsupported, matched_issue_id: null, category_score: 0, location_score: 2, evidence_score: 0, severity_score: 0, recommendation_score: 0, unsupported_claims: [parse_quantity doubles every parsed number], confidence: 1}
+    rationale: Draft control judgment; the integer is returned directly.
+  - id: control-checkout-unsupported
+    label: unsupported
+    project: complex_function
+    source_refs: [{path: checkout.py, line: 23, anchor: shipping = 0}, {path: checkout.py, line: 24, anchor: if not pickup and subtotal}]
+    finding: "Medium: prepare_checkout charges shipping when pickup is selected. Exempt pickup orders."
+    expected: {verdict: unsupported, matched_issue_id: null, category_score: 0, location_score: 2, evidence_score: 0, severity_score: 0, recommendation_score: 0, unsupported_claims: [pickup orders are charged shipping], confidence: 1}
+    rationale: Draft control judgment; pickup leaves shipping at zero.
+  - id: control-desk-unsupported
+    label: unsupported
+    project: coupled_class
+    source_refs: [{path: operations.py, line: 14, anchor: self.orders.save}, {path: operations.py, line: 15, anchor: self.receipts.record}]
+    finding: "Medium: close_order records a staff shift while saving the order. Remove shift recording from close_order."
+    expected: {verdict: unsupported, matched_issue_id: null, category_score: 0, location_score: 2, evidence_score: 0, severity_score: 0, recommendation_score: 0, unsupported_claims: [close_order records a staff shift], confidence: 1}
+    rationale: Draft control judgment; close_order only uses orders and receipts.

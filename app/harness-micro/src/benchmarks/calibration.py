@@ -14,7 +14,8 @@ from .project import load_project
 _ROOT = Path(__file__).resolve().parent
 _STATUS = "authored_unreviewed_uncalibrated"
 _VERDICTS = {"correct": "confirmed", "partial": "partial",
-             "false": "unsupported", "exaggerated": "partial"}
+             "false": "unsupported", "exaggerated": "partial",
+             "confirmed": "confirmed", "unsupported": "unsupported"}
 
 
 def _fields(value: object, names: str, context: str) -> None:
@@ -48,7 +49,7 @@ def _check_anchor(ref: object, root: Path, context: str) -> None:
         raise ValueError(f"{context}: stale source anchor at {location}:{line}")
 
 
-def validate_calibration_corpus(corpus: object) -> None:
+def validate_calibration_corpus(corpus: object, *, acceptance_control: bool = False) -> None:
     """Raise ValueError for invalid v1 data, including stale local provenance.
 
     This checks contracts, not correctness of the authored judgments.
@@ -91,7 +92,7 @@ def validate_calibration_corpus(corpus: object) -> None:
             raise ValueError(f"{case_id}: invalid confidence")
         if expected["verdict"] != _VERDICTS[label]:
             raise ValueError(f"{case_id}: verdict does not match label")
-        if bool(expected["unsupported_claims"]) != (label in {"false", "exaggerated"}):
+        if bool(expected["unsupported_claims"]) != (label in {"false", "exaggerated", "unsupported"}):
             raise ValueError(f"{case_id}: unsupported claims do not match label")
         issue_id = expected["matched_issue_id"]
         if issue_id is not None and issue_id not in {issue.id for issue in oracle.expected_findings}:
@@ -102,8 +103,11 @@ def validate_calibration_corpus(corpus: object) -> None:
         root = (oracle.project_dir / "project").resolve()
         for ref in refs:
             _check_anchor(ref, root, case_id)
-    if any(counts[label] < 5 for label in _VERDICTS):
-        raise ValueError("corpus: expected at least five cases per label")
+    required = {"confirmed", "partial", "unsupported"} if acceptance_control else {
+        "correct", "partial", "false", "exaggerated"}
+    minimum = 3 if acceptance_control else 5
+    if set(counts) != required or any(counts[label] < minimum for label in required):
+        raise ValueError(f"corpus: expected at least {minimum} cases per required label")
 
 
 def load_calibration_corpus() -> dict:
@@ -113,4 +117,14 @@ def load_calibration_corpus() -> dict:
     except (OSError, UnicodeError, yaml.YAMLError) as exc:
         raise ValueError(f"cannot load calibration corpus: {exc}") from exc
     validate_calibration_corpus(corpus)
+    return corpus
+
+
+def load_acceptance_control() -> dict:
+    """Return the separate, draft acceptance-control cohort."""
+    try:
+        corpus = yaml.safe_load((_ROOT / "acceptance_control.yml").read_text(encoding="utf-8"))
+    except (OSError, UnicodeError, yaml.YAMLError) as exc:
+        raise ValueError(f"cannot load acceptance control: {exc}") from exc
+    validate_calibration_corpus(corpus, acceptance_control=True)
     return corpus

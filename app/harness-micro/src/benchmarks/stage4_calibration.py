@@ -17,7 +17,7 @@ from pathlib import Path
 from typing import Callable, Mapping, Sequence
 from urllib.parse import urlsplit, urlunsplit
 
-from .calibration import load_calibration_corpus
+from .calibration import load_acceptance_control, load_calibration_corpus
 from .config import JudgeConfig, load_config
 from .evaluators.judge import evaluate_finding
 from .evaluators.judge_client import LLMJudgeClient
@@ -26,20 +26,42 @@ from .project import ExpectedFinding, ProjectOracle, load_project
 
 _ROOT = Path(__file__).resolve().parent
 _CORPUS_PATH = _ROOT / "calibration_corpus.yml"
+_CONTROL_PATH = _ROOT / "acceptance_control.yml"
 _SCORE_FIELDS = ("category_score", "location_score", "evidence_score", "severity_score", "recommendation_score")
+_TARGETED_IDS = ("tags-partial", "parse-partial", "dedup-partial", "checkout-partial", "desk-partial",
+                 "dedup-false", "checkout-false", "desk-false")
 
 
 def _sha256(path: Path) -> str:
     return hashlib.sha256(path.read_bytes()).hexdigest()
 
 
-def review_template(corpus: Mapping[str, object], rubric_path: Path) -> dict[str, object]:
+def _corpus_path(cohort_role: str) -> Path:
+    if cohort_role == "rubric_tuning":
+        return _CORPUS_PATH
+    if cohort_role == "acceptance_control":
+        return _CONTROL_PATH
+    raise ValueError(f"unknown cohort role: {cohort_role}")
+
+
+def _bundled_corpus_sha(corpus: Mapping[str, object], cohort_role: str) -> str:
+    """Bind published provenance to the exact validated, bundled cohort."""
+    path = _corpus_path(cohort_role)
+    bundled = load_calibration_corpus() if cohort_role == "rubric_tuning" else load_acceptance_control()
+    if corpus != bundled:
+        raise ValueError(f"corpus is not the exact bundled {cohort_role} cohort")
+    return _sha256(path)
+
+
+def review_template(corpus: Mapping[str, object], rubric_path: Path,
+                    cohort_role: str = "rubric_tuning") -> dict[str, object]:
     """Return a deliberately incomplete review form; no approval is implied."""
+    corpus_sha256 = _bundled_corpus_sha(corpus, cohort_role)
     cases = corpus["cases"]
     assert isinstance(cases, list)
     return {
         "schema_version": 1,
-        "corpus_sha256": _sha256(_CORPUS_PATH),
+        "corpus_sha256": corpus_sha256,
         "rubric_sha256": _sha256(rubric_path),
         "reviewer": None,
         "reviewed_at": None,
@@ -47,13 +69,15 @@ def review_template(corpus: Mapping[str, object], rubric_path: Path) -> dict[str
     }
 
 
-def validate_human_review(review: object, corpus: Mapping[str, object], rubric_path: Path) -> None:
+def validate_human_review(review: object, corpus: Mapping[str, object], rubric_path: Path,
+                          cohort_role: str = "rubric_tuning") -> None:
     """Require explicit approval of every pinned cohort case by a named human."""
+    corpus_sha256 = _bundled_corpus_sha(corpus, cohort_role)
     if not isinstance(review, dict) or set(review) != {
         "schema_version", "corpus_sha256", "rubric_sha256", "reviewer", "reviewed_at", "cases",
     }:
         raise ValueError("review: invalid fields")
-    if review["schema_version"] != 1 or review["corpus_sha256"] != _sha256(_CORPUS_PATH) or review["rubric_sha256"] != _sha256(rubric_path):
+    if review["schema_version"] != 1 or review["corpus_sha256"] != corpus_sha256 or review["rubric_sha256"] != _sha256(rubric_path):
         raise ValueError("review: corpus or rubric hash is not pinned to this cohort")
     if not isinstance(review["reviewer"], str) or not review["reviewer"].strip():
         raise ValueError("review: an explicit human reviewer is required")
@@ -73,7 +97,7 @@ def validate_human_review(review: object, corpus: Mapping[str, object], rubric_p
         if not isinstance(row["notes"], str):
             raise ValueError("review: notes must be text")
     if len(ids) != len(set(ids)) or set(ids) != set(expected_ids) or len(ids) != len(expected_ids):
-        raise ValueError("review: must contain all 20 exact case IDs once")
+        raise ValueError(f"review: must contain all {len(expected_ids)} exact case IDs once")
 
 
 def _source_evidence(case: Mapping[str, object], oracle: ProjectOracle, radius: int = 2) -> dict[str, object]:
@@ -93,6 +117,7 @@ def _source_evidence(case: Mapping[str, object], oracle: ProjectOracle, radius: 
 
 def _card(card: ExpectedFinding) -> dict[str, object]:
     return {
+        "reference_basis": "expected_finding_card_not_observed_evidence",
         "id": card.id, "category": card.category,
         "severity_min": card.severity_min, "severity_max": card.severity_max,
         "locations": list(card.locations), "acceptable_meanings": list(card.acceptable_meanings),
@@ -187,6 +212,18 @@ def _summary(rows: Sequence[Mapping[str, object]]) -> dict[str, object]:
     }
 
 
+def _diagnostics(rows: Sequence[Mapping[str, object]]) -> dict[str, object]:
+    statuses: dict[str, int] = {}
+    human_review = 0
+    for row in rows:
+        for envelope in row["envelopes"]:  # type: ignore[index,union-attr]
+            status = str(envelope.get("status"))
+            statuses[status] = statuses.get(status, 0) + 1
+        human_review += row["consensus"].get("requires_human_review") is True  # type: ignore[index,union-attr]
+    return {"technical_status_counts": dict(sorted(statuses.items())),
+            "cases_requiring_human_review": human_review}
+
+
 def _safe_url(url: str | None) -> str | None:
     if url is None:
         return None
@@ -203,19 +240,23 @@ async def calibrate(
     *, config: JudgeConfig, corpus: Mapping[str, object], case_ids: Sequence[str], output: Path,
     review: Path, bundle_root: Path | None = None,
     client_factory: Callable[[JudgeConfig], object] = LLMJudgeClient,
+    cohort_role: str = "rubric_tuning",
 ) -> dict[str, object]:
     """Preflight the selected cohort, then evaluate it and create one result file."""
     if output.exists():
         raise FileExistsError(f"output already exists: {output}")
     if not output.parent.is_dir():
         raise ValueError(f"output parent is not an existing directory: {output.parent}")
+    corpus_sha256 = _bundled_corpus_sha(corpus, cohort_role)
+    if cohort_role == "acceptance_control" and case_ids:
+        raise ValueError("case selection is not permitted for acceptance control")
     safe_url = _safe_url(config.url)
     review_raw = review.read_bytes()
     try:
         review_document = json.loads(review_raw.decode("utf-8"))
     except (UnicodeError, json.JSONDecodeError) as exc:
         raise ValueError("review must be valid UTF-8 JSON") from exc
-    validate_human_review(review_document, corpus, config.prompt.path)
+    validate_human_review(review_document, corpus, config.prompt.path, cohort_role)
     if config.evaluations_per_finding != 3:
         raise ValueError("calibration requires exactly 3 evaluations per finding")
     selected = [case for case in corpus["cases"] if not case_ids or case["id"] in case_ids]  # type: ignore[index]
@@ -245,10 +286,15 @@ async def calibrate(
                 "consensus": asdict(judged.consensus), "expected": dict(case["expected"]),
             })
     document = {
-        "schema_version": 1, "status": "calibration_run_not_automatically_calibrated",
-        "corpus_sha256": _sha256(_CORPUS_PATH), "rubric_sha256": _sha256(config.prompt.path),
+        "schema_version": 2, "status": "calibration_run_not_automatically_calibrated",
+        "corpus_sha256": corpus_sha256, "rubric_sha256": _sha256(config.prompt.path),
+        "rubric_version": config.prompt.version,
+        "cohort_role": cohort_role, "judge_config_version": config.judge_config_version,
         "provenance": {
             "settings": {"model": config.model, "url": safe_url,
+                         "temperature": config.temperature,
+                         "timeout_seconds": config.timeout_seconds,
+                         "max_transport_retries": config.max_transport_retries,
                          "evaluations_per_finding": config.evaluations_per_finding,
                          "confidence_threshold": config.confidence_threshold},
             "rubric_sha256": _sha256(config.prompt.path),
@@ -257,7 +303,7 @@ async def calibrate(
                        "reviewed_at": review_document["reviewed_at"]},
             "selected_case_count": len(selected), "corpus_case_count": len(corpus["cases"]),
         },
-        "cases": rows, "agreement": _summary(rows),
+        "cases": rows, "agreement": _summary(rows), "diagnostics": _diagnostics(rows),
     }
     encoded = (json.dumps(document, ensure_ascii=False, indent=2, sort_keys=True) + "\n").encode("utf-8")
     stream = tempfile.NamedTemporaryFile(dir=output.parent, delete=False)
@@ -277,10 +323,14 @@ def _parser() -> argparse.ArgumentParser:
     review = commands.add_parser("review", help="emit an unapproved human-review template offline")
     review.add_argument("--config-dir", type=Path)
     review.add_argument("--output", type=Path)
+    review.add_argument("--control", action="store_true")
     run = commands.add_parser("calibrate")
     run.add_argument("--live", action="store_true", help="explicitly permit judge network calls")
     run.add_argument("--config-dir", type=Path, required=True)
-    run.add_argument("--case", action="append", default=[])
+    selection = run.add_mutually_exclusive_group()
+    selection.add_argument("--case", action="append", default=[])
+    selection.add_argument("--targeted", action="store_true")
+    run.add_argument("--control", action="store_true")
     run.add_argument("--review", type=Path, required=True)
     run.add_argument("--output", type=Path, required=True)
     run.add_argument("--bundle-root", type=Path)
@@ -289,10 +339,13 @@ def _parser() -> argparse.ArgumentParser:
 
 def main(argv: Sequence[str] | None = None) -> int:
     args = _parser().parse_args(argv)
-    corpus = load_calibration_corpus()
+    if args.control and args.command == "calibrate" and (args.case or args.targeted):
+        raise ValueError("case selection is not permitted with --control; the control must run in full")
+    cohort_role = "acceptance_control" if args.control else "rubric_tuning"
+    corpus = load_acceptance_control() if args.control else load_calibration_corpus()
     config = load_config(args.config_dir).judge
     if args.command == "review":
-        document = review_template(corpus, config.prompt.path)
+        document = review_template(corpus, config.prompt.path, cohort_role)
         text = json.dumps(document, ensure_ascii=False, indent=2, sort_keys=True) + "\n"
         if args.output:
             with args.output.open("x", encoding="utf-8", newline="\n") as stream:
@@ -304,8 +357,9 @@ def main(argv: Sequence[str] | None = None) -> int:
         raise ValueError("calibrate requires explicit --live")
     if args.output.exists():
         raise FileExistsError(f"output already exists: {args.output}")
-    asyncio.run(calibrate(config=config, corpus=corpus, case_ids=args.case, output=args.output,
-                          review=args.review, bundle_root=args.bundle_root))
+    case_ids = _TARGETED_IDS if args.targeted else args.case
+    asyncio.run(calibrate(config=config, corpus=corpus, case_ids=case_ids, output=args.output,
+                          review=args.review, bundle_root=args.bundle_root, cohort_role=cohort_role))
     return 0
 
 

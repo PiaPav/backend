@@ -13,7 +13,7 @@ ROOT = Path(__file__).resolve().parents[1]
 
 
 def _config(repeats: int = 3, threshold: float = 0.7) -> JudgeConfig:
-    return JudgeConfig(1, "1.0.0", True, "https://judge.invalid", "judge", "KEY", 0.1, 2, 2, repeats, threshold, PromptConfig(ROOT / "prompts/judge.md", "0.1.0", "0" * 64, "uncalibrated"))
+    return JudgeConfig(1, "1.0.0", True, "https://judge.invalid", "judge", "KEY", 0.1, 2, 2, repeats, threshold, PromptConfig(ROOT / "prompts/judge.md", "0.2.0", "0" * 64, "uncalibrated"))
 
 
 def _decision(verdict: str = "confirmed", confidence: float = 0.9, issue_id: str | None = "ISSUE-001", score: int = 2) -> dict[str, object]:

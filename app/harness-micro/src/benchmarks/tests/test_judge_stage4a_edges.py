@@ -19,7 +19,7 @@ def _config(*, retries: int = 1, repeats: int = 1) -> JudgeConfig:
     return JudgeConfig(
         1, "1.0.0", True, "https://judge.invalid", "judge", "TEST_JUDGE_KEY",
         0.1, 2, retries, repeats, 0.7,
-        PromptConfig(ROOT / "prompts/judge.md", "0.1.0", "0" * 64, "uncalibrated"),
+        PromptConfig(ROOT / "prompts/judge.md", "0.2.0", "0" * 64, "uncalibrated"),
     )
 
 

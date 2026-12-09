@@ -11,7 +11,7 @@ evaluator используют публичные контракты харне�
   отключённую по умолчанию конфигурацию судьи;
 - `schemas/` содержит JSON Schema Draft 2020-12 для карточки проекта, результата
   запуска и решения судьи;
-- `prompts/judge.md` — версия `0.1.0`, статус `uncalibrated`;
+- `prompts/judge.md` — версия `0.2.0`, статус `uncalibrated`;
 - `runs/` предназначен только для локальных результатов и игнорируется Git.
 
 ## Пилот Этапов 2–3
@@ -199,8 +199,8 @@ $env:BENCHMARK_ACCEPT_STAGE2_EXPORTS = '1'
   последовательные повторные оценки и консервативный majority consensus;
 - unit-тесты используют только инъецируемый offline transport: live API не
   вызывается и ключи не записываются в результаты;
-- rubric остаётся `uncalibrated`; реальная оценка согласия с человеком не
-  проводилась.
+- rubric `0.2.0` остаётся `uncalibrated`; пять сохранённых live-серий относятся
+  к `0.1.0` и служат только исторической точкой сравнения.
 
 ## Офлайн-постобработка этапов 4–6
 
@@ -273,6 +273,65 @@ Chat Completions (клиент использует его как есть), т�
 штатном входе с карточками, а не независимый тест точности. CLI не объявляет
 модель калиброванной автоматически. Live-оценка сохранённых ответов анализатора
 этой командой не запускается: она предназначена для калибровочного корпуса.
+
+### Следующая итерация этапа 4
+
+1. **Адресная перепроверка.** Из `app/harness-micro/src` создайте новый шаблон
+   и подтвердите все 20 разметок для rubric `0.2.0`. Review от `0.1.0` не подойдёт.
+   `--targeted` выбирает ровно пять `*-partial` и три проблемных `*-false`.
+   Каждая серия — 24 оценки без учёта транспортных повторов:
+
+   ```powershell
+   & ../.venv/Scripts/python.exe -B -m benchmarks.stage4_calibration review `
+     --config-dir benchmarks/configs --output benchmarks/runs/stage4-v020-review.json
+   # После ручного подтверждения review и настройки ключа в окружении:
+   foreach ($n in 1..3) {
+     & ../.venv/Scripts/python.exe -B -m benchmarks.stage4_calibration calibrate --live `
+       --config-dir benchmarks/configs --review benchmarks/runs/stage4-v020-review.json `
+       --targeted --output "benchmarks/runs/stage4-v020-targeted-r$n.json"
+     if ($LASTEXITCODE -ne 0) { break }
+   }
+   ```
+
+   Офлайн-сравнение на тех же восьми кейсах:
+
+   ```powershell
+   $old = @('benchmarks/runs/stage4-calibration.json') + @(2..5 | ForEach-Object { "benchmarks/runs/stage4-calibration-r$_.json" })
+   $new = @(1..3 | ForEach-Object { "benchmarks/runs/stage4-v020-targeted-r$_.json" })
+   & ../.venv/Scripts/python.exe -B -m benchmarks.reports.calibration_report --targeted --baseline $old --candidate $new
+   ```
+
+   Отчёт отдельно считает голоса, неразрешённые кейсы и точную пару «вердикт +
+   ID»: основной знаменатель — все кейс-прогоны, а не только разрешённые.
+   Три новых кода: `provider_response_shape`, `invalid_json`,
+   `schema_violation`. Старый `invalid_judge_response` не раскладывается задним
+   числом. Отчёт также показывает, какие настройки не записывались в v1:
+   для сравнения удерживайте их неизменными. Три серии по восемь кейсов —
+   восемь уникальных кейсов, не 24 независимых примера.
+
+2. **Контроль после адресной проверки.** Не используйте `acceptance_control.yml`
+   для дальнейшей настройки rubric. Сначала согласуйте пороги, затем при
+   неизменной rubric подтвердите все девять черновых разметок отдельно от
+   tuning-корпуса. Для этой выборки не нужен `--bundle-root`.
+
+   ```powershell
+   & ../.venv/Scripts/python.exe -B -m benchmarks.stage4_calibration review --control `
+     --config-dir benchmarks/configs --output benchmarks/runs/stage4-v020-control-review.json
+   # После ручной проверки, не подставляя прежние хеши или подтверждения:
+   & ../.venv/Scripts/python.exe -B -m benchmarks.stage4_calibration calibrate --live --control `
+     --config-dir benchmarks/configs --review benchmarks/runs/stage4-v020-control-review.json `
+     --output benchmarks/runs/stage4-v020-control.json
+   & ../.venv/Scripts/python.exe -B -m benchmarks.reports.calibration_report `
+     --baseline benchmarks/runs/stage4-v020-control.json
+   ```
+
+   **Предложение для предварительного согласования:** для трёх адресных серий —
+   не менее 2/3 точных итоговых пар на каждом из восьми кейсов и 69/72
+   технически валидных ответов. Для контроля — не менее 8/9 точных пар по всем
+   кейсам, не менее 2/3 в каждом классе и 3/3 для `unsupported`, не более
+   1/9 без решения и не менее 26/27 технически валидных ответов. Это малая
+   проверка приёмки на тех же типах задач, не оценка production-точности.
+   CLI не принимает решение о калибровке; до ручной приёмки этап 5 закрыт.
 
 ## Версионирование
 

@@ -6,10 +6,13 @@ from pathlib import Path
 
 import pytest
 
-from benchmarks.calibration import load_calibration_corpus
+from benchmarks.calibration import load_acceptance_control, load_calibration_corpus
 from benchmarks.config import load_config
 from benchmarks.evaluators.judge_client import JudgeTechnicalResult
-from benchmarks.stage4_calibration import _summary, calibrate, review_template, validate_human_review
+from benchmarks.project import load_project
+from benchmarks.reports.calibration_report import build_calibration_report
+from benchmarks.stage4_calibration import (_TARGETED_IDS, _parser, _summary, _technical_evidence,
+                                           calibrate, review_template, validate_human_review)
 
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -39,6 +42,24 @@ def test_review_template_is_never_prefilled_as_human_approval():
     assert template["reviewer"] is None
     assert len(template["cases"]) == 20
     assert all(row["accepted"] is None for row in template["cases"])
+
+
+def test_control_review_is_full_unapproved_and_bound_separately():
+    rubric = ROOT / "prompts" / "judge.md"
+    tuning = review_template(load_calibration_corpus(), rubric)
+    control = review_template(load_acceptance_control(), rubric, "acceptance_control")
+    assert len(control["cases"]) == 9
+    assert all(row["accepted"] is None for row in control["cases"])
+    assert control["corpus_sha256"] != tuning["corpus_sha256"]
+    assert control["rubric_sha256"] == tuning["rubric_sha256"]
+
+
+def test_targeted_selection_is_exact_and_mutually_exclusive_with_case():
+    assert _TARGETED_IDS == ("tags-partial", "parse-partial", "dedup-partial", "checkout-partial",
+                             "desk-partial", "dedup-false", "checkout-false", "desk-false")
+    with pytest.raises(SystemExit):
+        _parser().parse_args(["calibrate", "--config-dir", ".", "--review", "r", "--output", "o",
+                              "--targeted", "--case", "tags-partial"])
 
 
 def test_review_requires_exact_full_pinned_explicit_cohort():
@@ -93,6 +114,90 @@ def test_fake_calibration_has_three_calls_no_oracle_answer_leak_and_sanitized_ou
     assert all("response_id" not in envelope for envelope in document["cases"][0]["envelopes"])
     assert document["status"] == "calibration_run_not_automatically_calibrated"
     assert document["provenance"]["review"]["reviewer"] == "Human Reviewer"
+    assert document["schema_version"] == 2
+    assert document["cohort_role"] == "rubric_tuning"
+    assert document["judge_config_version"] == config.judge_config_version
+    assert document["rubric_version"] == config.prompt.version
+    assert document["provenance"]["settings"]["confidence_threshold"] == config.confidence_threshold
+    assert document["provenance"]["settings"]["temperature"] == config.temperature
+    assert document["provenance"]["settings"]["timeout_seconds"] == config.timeout_seconds
+    assert document["provenance"]["settings"]["max_transport_retries"] == config.max_transport_retries
+    assert set(document["diagnostics"]) == {"technical_status_counts", "cases_requiring_human_review"}
+
+
+def test_control_preflights_in_full_without_bundle_and_only_after_human_review(tmp_path):
+    corpus = load_acceptance_control()
+    config = replace(load_config().judge, enabled=True, url="https://invalid.example", model="fake")
+    review_document = review_template(corpus, config.prompt.path, "acceptance_control")
+    review_document["reviewer"] = "Human Reviewer"
+    review_document["reviewed_at"] = "2026-12-09T12:00:00Z"
+    for row in review_document["cases"]:
+        row["accepted"] = True
+    review = tmp_path / "control-review.json"
+    review.write_text(json.dumps(review_document), encoding="utf-8")
+    document = asyncio.run(calibrate(
+        config=config, corpus=corpus, case_ids=[], output=tmp_path / "control-result.json",
+        review=review, client_factory=FakeClient, cohort_role="acceptance_control"))
+    assert document["cohort_role"] == "acceptance_control"
+    assert document["provenance"]["selected_case_count"] == 9
+    assert len(FakeClient.instances[-1].messages) == 27
+    payload = json.loads(FakeClient.instances[-1].messages[0][1]["content"])
+    assert payload["candidate_expected_cards"][0]["reference_basis"] == \
+        "expected_finding_card_not_observed_evidence"
+
+
+@pytest.mark.parametrize(("cohort_role", "loader"), [
+    ("rubric_tuning", load_calibration_corpus),
+    ("acceptance_control", load_acceptance_control),
+])
+def test_v2_writer_output_round_trips_through_offline_report_reader(
+        tmp_path, cohort_role, loader):
+    corpus = loader()
+    config = replace(load_config().judge, enabled=True,
+                     url="https://invalid.example", model="fake")
+    review_document = review_template(corpus, config.prompt.path, cohort_role)
+    review_document.update(reviewer="Human Reviewer", reviewed_at="2026-12-09T12:00:00Z")
+    for row in review_document["cases"]:
+        row["accepted"] = True
+    review = tmp_path / f"{cohort_role}-review.json"
+    review.write_text(json.dumps(review_document), encoding="utf-8")
+    output = tmp_path / f"{cohort_role}-result.json"
+
+    selected = [] if cohort_role == "acceptance_control" else [corpus["cases"][0]["id"]]
+    written = asyncio.run(calibrate(
+        config=config, corpus=corpus, case_ids=selected, output=output,
+        review=review, client_factory=FakeClient, cohort_role=cohort_role))
+    read = build_calibration_report([output])
+
+    assert written["schema_version"] == 2
+    assert written["cohort_role"] == cohort_role
+    expected_ids = sorted(case["id"] for case in corpus["cases"]) if not selected else selected
+    assert read["baseline"]["case_ids"] == expected_ids
+
+
+def test_control_partial_selection_is_rejected_by_direct_api(tmp_path):
+    corpus = load_acceptance_control()
+    config = replace(load_config().judge, enabled=True, url="https://invalid.example", model="fake")
+    review_document = review_template(corpus, config.prompt.path, "acceptance_control")
+    review_document.update(reviewer="Human Reviewer", reviewed_at="2026-12-09T12:00:00Z")
+    for row in review_document["cases"]:
+        row["accepted"] = True
+    review = tmp_path / "control-review.json"
+    review.write_text(json.dumps(review_document), encoding="utf-8")
+    with pytest.raises(ValueError, match="case selection"):
+        asyncio.run(calibrate(config=config, corpus=corpus, case_ids=[corpus["cases"][0]["id"]],
+                              output=tmp_path / "partial.json", review=review,
+                              client_factory=FakeClient, cohort_role="acceptance_control"))
+
+
+def test_review_and_run_reject_modified_or_wrong_bundled_corpus(tmp_path):
+    rubric = ROOT / "prompts" / "judge.md"
+    modified = deepcopy(load_calibration_corpus())
+    modified["cases"][0]["finding"] += " changed"
+    with pytest.raises(ValueError, match="exact bundled"):
+        review_template(modified, rubric)
+    with pytest.raises(ValueError, match="exact bundled"):
+        review_template(load_acceptance_control(), rubric, "rubric_tuning")
 
 
 def test_output_collision_is_rejected_before_client_entry(tmp_path):
@@ -144,28 +249,36 @@ def test_unresolved_exact_pair_is_not_counted_in_unconditional_numerator():
     assert agreement["exact_verdict_and_issue_id"] == {"matches": 0, "denominator": 1, "rate": 0.0}
 
 
-def test_required_import_cycle_evidence_uses_explicit_bundle_root(tmp_path):
-    corpus = {"cases": [{"id": "cycle", "project": "import_cycle",
-                         "source_refs": [{"path": "package_a/service.py", "line": 1,
-                                          "anchor": "from package_b import repository"}],
-                         "finding": "Dependency cycle",
-                         "expected": {"verdict": "confirmed", "matched_issue_id": "ISSUE-001",
-                                      "category_score": 2, "location_score": 2, "evidence_score": 3,
-                                      "severity_score": 2, "recommendation_score": 2}}]}
-    config = replace(load_config().judge, enabled=True, url="https://invalid.example", model="fake")
-    _, review = _review_file(tmp_path)
-    review_document = json.loads(review.read_text(encoding="utf-8"))
-    review_document["cases"] = [{"id": "cycle", "accepted": True, "notes": ""}]
-    review.write_text(json.dumps(review_document), encoding="utf-8")
+def test_required_import_cycle_evidence_uses_explicit_bundle_root(tmp_path, monkeypatch):
+    oracle = load_project(ROOT / "projects" / "import_cycle")
+    cards = list(oracle.expected_findings)
     with pytest.raises(ValueError, match="explicit --bundle-root"):
-        asyncio.run(calibrate(config=config, corpus=corpus, case_ids=[], output=tmp_path / "result.json",
-                              review=review, client_factory=FakeClient))
-    document = asyncio.run(calibrate(
-        config=config, corpus=corpus, case_ids=[], output=tmp_path / "bundled.json",
-        review=review, bundle_root=ROOT / "producer_exports", client_factory=FakeClient))
-    payload = json.loads(FakeClient.instances[-1].messages[0][1]["content"])
-    assert payload["relevant_evidence"]["graph"]["status"] == "available"
-    assert document["provenance"]["selected_case_count"] == 1
+        _technical_evidence(cards, oracle, None)
+
+    requested = {}
+
+    class BoundBundle:
+        binding = {"manifest": "independently-verified"}
+
+        def select_for_judging(self, selected):
+            requested["cards"] = list(selected)
+            return {"graph": {"status": "available", "findings": [
+                {"finding_id": "ISSUE-001", "status": "available", "rows": []},
+            ]}}
+
+    def fake_loader(manifest, loaded_oracle):
+        requested["manifest"] = manifest
+        requested["oracle"] = loaded_oracle
+        return BoundBundle()
+
+    monkeypatch.setattr("benchmarks.evidence.load_evidence_bundle", fake_loader)
+    bundle_root = tmp_path / "explicit-bundles"
+    evidence = _technical_evidence(cards, oracle, bundle_root)
+
+    assert requested["manifest"] == bundle_root / "import_cycle" / "manifest.json"
+    assert requested["oracle"] is oracle
+    assert requested["cards"] == cards
+    assert evidence["graph"]["status"] == "available"
 
 
 def test_entire_corpus_is_preflighted_before_client_creation(tmp_path):
@@ -173,7 +286,7 @@ def test_entire_corpus_is_preflighted_before_client_creation(tmp_path):
     corpus["cases"][-1]["source_refs"][0]["anchor"] = "not the source line"
     FakeClient.instances.clear()
     _, review = _review_file(tmp_path)
-    with pytest.raises(ValueError, match="source reference"):
+    with pytest.raises(ValueError, match="exact bundled"):
         asyncio.run(calibrate(config=load_config().judge, corpus=corpus, case_ids=[],
                                output=tmp_path / "result.json", review=review, client_factory=FakeClient))
     assert not FakeClient.instances
@@ -201,13 +314,13 @@ def test_source_anchor_is_case_sensitive_substring_on_exact_line_without_fallbac
     FakeClient.instances.clear()
     _, review = _review_file(tmp_path)
 
-    with pytest.raises(ValueError, match="source reference"):
+    with pytest.raises(ValueError, match="exact bundled"):
         asyncio.run(calibrate(config=load_config().judge, corpus=corpus, case_ids=["tags-correct"],
                                output=tmp_path / "wrong-line.json", review=review, client_factory=FakeClient))
 
     ref["line"] -= 1
     ref["anchor"] = ref["anchor"].upper()
-    with pytest.raises(ValueError, match="source reference"):
+    with pytest.raises(ValueError, match="exact bundled"):
         asyncio.run(calibrate(config=load_config().judge, corpus=corpus, case_ids=["tags-correct"],
                                output=tmp_path / "wrong-case.json", review=review, client_factory=FakeClient))
     assert not FakeClient.instances
