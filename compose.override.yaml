@@ -1,0 +1,152 @@
+# Локальная конфигурация с новым PostgreSQL-томом для проекта Compose.
+# Задайте apikey для Harness в корневом .env или окружении оболочки.
+# Для MCP включите профиль mcp после создания ключа Gateway и карты ключей.
+x-rabbitmq-url: &rabbitmq-url amqp://analysis:analysis@rabbitmq:5672/
+x-tenant: &tenant ${TENANT_ID:-local}
+x-postgres-password: &postgres-password ${POSTGRES_PASSWORD:-piapav-local-postgres}
+x-minio-user: &minio-user ${AWS_ACCESS_KEY_ID:-piapav-local}
+x-minio-password: &minio-password ${AWS_SECRET_ACCESS_KEY:-piapav-local-minio}
+x-minio-image: &minio-image ${PIAPAV_MINIO_IMAGE:-ghcr.io/netvark/minio@sha256:14cea493d9a34af32f524e538b8346cf79f3321eff8e708c1e2960462bd8936e}
+
+x-artifact-environment: &artifact-environment
+  TENANT_ID: *tenant
+  RABBITMQ_URL: *rabbitmq-url
+  S3_ENDPOINT_URL: http://minio:9000
+  S3_BUCKET: ${S3_BUCKET:-piapav-artifacts}
+  AWS_REGION: ${AWS_REGION:-us-east-1}
+  AWS_ACCESS_KEY_ID: *minio-user
+  AWS_SECRET_ACCESS_KEY: *minio-password
+
+x-postgres-environment: &postgres-environment
+  POSTGRES_HOST: postgres
+  POSTGRES_PORT: "5432"
+  POSTGRES_USER: piapav_user
+  POSTGRES_PASSWORD: *postgres-password
+
+services:
+  rabbitmq:
+    container_name: !reset null
+
+  postgres:
+    environment:
+      POSTGRES_USER: piapav_user
+      POSTGRES_PASSWORD: *postgres-password
+      POSTGRES_DB: harness_db
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -h 127.0.0.1 -U piapav_user -d harness_db"]
+
+  postgres-init:
+    image: postgres:18.7
+    depends_on:
+      postgres:
+        condition: service_healthy
+    environment:
+      PGPASSWORD: *postgres-password
+    entrypoint: ["/bin/sh", "-ec"]
+    command:
+      - |
+        psql -h postgres -U piapav_user -d postgres -v ON_ERROR_STOP=1 <<'SQL'
+        SELECT 'CREATE DATABASE gateway_db OWNER piapav_user'
+          WHERE NOT EXISTS (SELECT 1 FROM pg_database WHERE datname = 'gateway_db')
+        \gexec
+        SQL
+
+  minio:
+    image: *minio-image
+    command: ["server", "/data", "--console-address", ":9001"]
+    environment:
+      MINIO_ROOT_USER: *minio-user
+      MINIO_ROOT_PASSWORD: *minio-password
+      MINIO_REGION_NAME: ${AWS_REGION:-us-east-1}
+    healthcheck:
+      test: ["CMD", "curl", "--fail", "--silent", "http://127.0.0.1:9000/minio/health/live"]
+      interval: 3s
+      timeout: 3s
+      retries: 20
+    ports:
+      - "127.0.0.1:9000:9000"
+      - "127.0.0.1:9001:9001"
+    volumes:
+      - minio_data:/data
+
+  minio-init:
+    image: *minio-image
+    depends_on:
+      minio:
+        condition: service_healthy
+    environment: *artifact-environment
+    entrypoint: ["/bin/sh", "-ec"]
+    command:
+      - |
+        bucket_url="$${S3_ENDPOINT_URL}/$${S3_BUCKET}"
+        signer="aws:amz:$${AWS_REGION}:s3"
+        credentials="$${AWS_ACCESS_KEY_ID}:$${AWS_SECRET_ACCESS_KEY}"
+        if curl --fail --silent --head --aws-sigv4 "$$signer" --user "$$credentials" "$$bucket_url" >/dev/null; then
+          exit 0
+        fi
+        curl --fail --silent --show-error --request PUT --aws-sigv4 "$$signer" --user "$$credentials" "$$bucket_url"
+
+  parser:
+    env_file: !reset []
+    environment: *artifact-environment
+    depends_on:
+      minio-init:
+        condition: service_completed_successfully
+
+  metrics:
+    env_file: !reset []
+    environment: *artifact-environment
+    depends_on:
+      minio-init:
+        condition: service_completed_successfully
+
+  harness:
+    env_file: !reset []
+    environment:
+      <<: [*artifact-environment, *postgres-environment]
+      POSTGRES_DB: harness_db
+      url: ${url:-https://api.deepseek.com}
+      apikey: ${apikey:-}
+      model: ${model:-deepseek-flash}
+      prompts_dir: prompts
+    depends_on:
+      postgres-init:
+        condition: service_completed_successfully
+      minio-init:
+        condition: service_completed_successfully
+
+  gateway:
+    env_file: !reset []
+    environment:
+      <<: [*artifact-environment, *postgres-environment]
+      POSTGRES_DB: gateway_db
+      HARNESS_DB_HOST: postgres
+      HARNESS_DB_PORT: "5432"
+      HARNESS_DB_NAME: harness_db
+      HARNESS_DB_USER: piapav_user
+      HARNESS_DB_PASSWORD: *postgres-password
+      ACCESS_SECRET_KEY: ${ACCESS_SECRET_KEY:-piapav-local-access-signing-key}
+      REFRESH_SECRET_KEY: ${REFRESH_SECRET_KEY:-piapav-local-refresh-signing-key}
+      ACCESS_TOKEN_EXPIRE_MINUTES: ${ACCESS_TOKEN_EXPIRE_MINUTES:-30}
+      REFRESH_TOKEN_EXPIRE_DAYS: ${REFRESH_TOKEN_EXPIRE_DAYS:-7}
+    depends_on:
+      postgres-init:
+        condition: service_completed_successfully
+      minio-init:
+        condition: service_completed_successfully
+
+  mcp:
+    profiles: [mcp]
+    build:
+      context: ./app/mcp-server
+    environment:
+      PIAPAV_GATEWAY_URL: http://gateway:8000
+      PIAPAV_MCP_CREDENTIALS: ${PIAPAV_MCP_CREDENTIALS:-}
+    ports:
+      - "127.0.0.1:8001:8001"
+    depends_on:
+      - gateway
+
+volumes:
+  postgres_data: !override {}
+  minio_data:

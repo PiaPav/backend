@@ -58,6 +58,28 @@ Gateway
 
 ## Запуск
 
+### Локальный стенд с MinIO
+
+Compose автоматически подхватывает [локальный override](compose.override.yaml). Он создаёт том PostgreSQL для текущего проекта, базы `gateway_db` и `harness_db`, а также бакет MinIO `piapav-artifacts`. Файл `app/gateway/.env` для этого режима не требуется. Переопределения локальных настроек берутся из корневого `.env` или окружения оболочки.
+
+Задайте ключ LLM в переменной `apikey` и запустите основной поток анализа.
+
+```bash
+docker compose up -d --build
+```
+
+Для первого запуска MCP создайте персональный ключ через `POST /v1/api-keys`. Задайте `PIAPAV_MCP_CREDENTIALS` как JSON-отображение `{"<отдельный MCP-ключ>":"<ключ Gateway>"}`, затем запустите профиль.
+
+```bash
+docker compose --profile mcp up -d --build
+```
+
+MCP принимает запросы на `http://127.0.0.1:8001/mcp` с заголовком `X-MCP-Key`. Консоль MinIO доступна на `http://127.0.0.1:9001`. [Создание ключа Gateway и настройки MCP](app/mcp-server/README.md)
+
+### Запуск с внешними хранилищами
+
+Команды с `-f compose.yaml` используют основной Compose-файл с внешним бакетом S3 и существующим томом PostgreSQL.
+
 ### Требования
 
 - Docker и Docker Compose.
@@ -84,7 +106,7 @@ S3-поток рассчитан на новые запуски анализа. 
 Для создания базы данных Gateway в уже запущенном PostgreSQL:
 
 ```bash
-docker compose exec postgres psql -U piapav_user -d postgres -c "CREATE DATABASE gateway_db OWNER piapav_user;"
+docker compose -f compose.yaml exec postgres psql -U piapav_user -d postgres -c "CREATE DATABASE gateway_db OWNER piapav_user;"
 ```
 
 Таблицы Gateway создаются автоматически при запуске приложения.
@@ -94,19 +116,19 @@ docker compose exec postgres psql -U piapav_user -d postgres -c "CREATE DATABASE
 Из директории `backend`:
 
 ```bash
-docker compose up -d --build
+docker compose -f compose.yaml up -d --build
 ```
 
 Проверка состояния контейнеров:
 
 ```bash
-docker compose ps
+docker compose -f compose.yaml ps
 ```
 
 Просмотр логов:
 
 ```bash
-docker compose logs -f gateway parser metrics harness
+docker compose -f compose.yaml logs -f gateway parser metrics harness
 ```
 
 ### Доступные интерфейсы
