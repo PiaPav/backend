@@ -2,40 +2,20 @@ import asyncio
 import logging
 import os
 
+from artifact_storage import S3Store
 from infrastructure.broker.manager import RabbitMQManager
 from infrastructure.broker_adapters import (
     AsyncPublisher,
+    HARNESS_INPUT_QUEUE,
     declare_topology,
 )
 from infrastructure.broker.interface import DeliveryDecision
 
 from .composition import build_handler
-from .harness_handler import DeliveryContext
-
-from pathlib import Path
-from .local_adapters import LocalInputMaterializer, LocalResultStore, InMemoryIdempotencyStore
+from .harness_handler import METRICS_READY_EVENT, DeliveryContext, to_harness_event
+from .local_adapters import InMemoryIdempotencyStore
+from .s3_adapters import S3InputMaterializer, S3ResultStore
 from utils.config import CONFIG
-
-
-def to_harness_event(event):
-    payload = event["payload"]
-
-    return {
-        **event,
-        "event_id": f"{event['event_id']}:harness-start",
-        "event_type": "harness.start.v1",
-        "causation_id": event["event_id"],
-        "producer": {
-            "service": "harness-adapter",
-            "version": "1",
-        },
-        "payload": {
-            "source_uri": payload["source_uri"],
-            "graph": payload["graph"],
-            "metrics": payload["metrics"],
-            "source_index": payload["source_index"],
-        },
-    }
 
 
 async def main(materializer, result_store, idempotency):
@@ -61,8 +41,6 @@ async def main(materializer, result_store, idempotency):
         context = DeliveryContext(authorized_tenant_id=os.environ["TENANT_ID"])
 
         async def consume(event):
-            logging.info("Received: %s", event["event_type"])
-
             try:
                 harness_event = to_harness_event(event)
             except (KeyError, TypeError, ValueError):
@@ -73,7 +51,7 @@ async def main(materializer, result_store, idempotency):
 
             return DeliveryDecision(decision.value)
 
-        await broker.consume(queue_name="harness.input", routing_key="metrics.ready.v1", handler=consume)
+        await broker.consume(queue_name=HARNESS_INPUT_QUEUE, routing_key=METRICS_READY_EVENT, handler=consume)
 
         logging.info("Harness is ready")
 
@@ -84,8 +62,9 @@ async def main(materializer, result_store, idempotency):
 
 
 if __name__ == "__main__":
+    store = S3Store.from_env()
     asyncio.run(main(
-        materializer=LocalInputMaterializer(),
-        result_store=LocalResultStore(Path("/data/results")),
+        materializer=S3InputMaterializer(store),
+        result_store=S3ResultStore(store),
         idempotency=InMemoryIdempotencyStore(),
     ))

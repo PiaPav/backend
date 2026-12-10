@@ -4,11 +4,13 @@ COPY --from=ghcr.io/astral-sh/uv:latest /uv /usr/local/bin/uv
 
 WORKDIR /app
 
+ENV PYTHONPATH=/app
+COPY artifact_storage/ ./artifact_storage/
 COPY gateway/ ./gateway/
 
 WORKDIR /app/gateway
 
-RUN uv sync --frozen --no-dev
+RUN uv sync --no-dev
 
 EXPOSE 8000
 

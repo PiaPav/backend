@@ -17,12 +17,16 @@ _INVALID_SOURCE_INDEX_MESSAGE = "Canonical source index validation failed"
 
 
 class CanonicalParserGateway:
+    def __init__(self, *, source_index_root: str | None = None) -> None:
+        self._source_index_root = source_index_root
+
     def parse(
         self, source_path: Path, graph_output_path: Path, source_index_output_path: Path
     ) -> tuple[Path, Path]:
         try:
+            options = {"source_index_root": self._source_index_root} if self._source_index_root is not None else {}
             return parser.parse_project_with_source_index(
-                source_path, graph_output_path, source_index_output_path
+                source_path, graph_output_path, source_index_output_path, **options,
             )
         except GraphValidationError as error:
             raise InvalidGraphDtoError("Canonical graph validation failed") from error

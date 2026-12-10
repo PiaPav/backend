@@ -25,13 +25,13 @@ PiaPav — система автоматизированного статиче�
 
 ```text
 Gateway
-  │ parser.start.v1
+  │ parser.start.v2
   ▼
 Parser
-  │ graph.ready.v1
+  │ graph.ready.v2
   ▼
 Metrics
-  │ metrics.ready.v1
+  │ metrics.ready.v2
   ▼
 Harness
   │ harness.completed.v1
@@ -41,7 +41,7 @@ Gateway
 
 Центральный оркестратор отсутствует. Каждый микросервис самостоятельно обрабатывает входные события и публикует результаты своей работы.
 
-Исходный код, промежуточные артефакты и результаты анализа хранятся в общей файловой директории `/data`. Через RabbitMQ передаются события и URI артефактов, а не их содержимое.
+Снимки исходников, графы, индексы, метрики и результаты анализа хранятся в S3. Сервисы передают через RabbitMQ дескрипторы объектов и при необходимости скачивают их во временные каталоги. Поля событий и форматы артефактов описаны в [контрактах данных](MICROSERVICE_DATA_CONTRACTS.md).
 
 ## Технологический стек
 
@@ -58,12 +58,35 @@ Gateway
 
 ## Запуск
 
+### Локальный стенд с MinIO
+
+Compose автоматически подхватывает [локальный override](compose.override.yaml). Он создаёт том PostgreSQL для текущего проекта, базы `gateway_db` и `harness_db`, а также бакет MinIO `piapav-artifacts`. Файл `app/gateway/.env` для этого режима не требуется. Переопределения локальных настроек берутся из корневого `.env` или окружения оболочки.
+
+Задайте ключ LLM в переменной `apikey` и запустите основной поток анализа.
+
+```bash
+docker compose up -d --build
+```
+
+Для первого запуска MCP создайте персональный ключ через `POST /v1/api-keys`. Задайте `PIAPAV_MCP_CREDENTIALS` как JSON-отображение `{"<отдельный MCP-ключ>":"<ключ Gateway>"}`, затем запустите профиль.
+
+```bash
+docker compose --profile mcp up -d --build
+```
+
+MCP принимает запросы на `http://127.0.0.1:8001/mcp` с заголовком `X-MCP-Key`. Консоль MinIO доступна на `http://127.0.0.1:9001`. [Создание ключа Gateway и настройки MCP](app/mcp-server/README.md)
+
+### Запуск с внешними хранилищами
+
+Команды с `-f compose.yaml` используют основной Compose-файл с внешним бакетом S3 и существующим томом PostgreSQL.
+
 ### Требования
 
 - Docker и Docker Compose.
 - Настроенный API-ключ LLM-провайдера.
 - Файлы конфигурации `.env`.
 - Инициализированный PostgreSQL volume с базами `gateway_db` и `harness_db`.
+- Созданный бакет в AWS S3 или внешнем S3-совместимом хранилище. Сервисы должны иметь доступ к чтению и записи объектов.
 
 ### Конфигурация
 
@@ -76,10 +99,14 @@ backend/app/gateway/.env
 
 Конфигурация включает параметры подключения к RabbitMQ, PostgreSQL, настройки JWT и LLM-провайдера.
 
+В корневом `.env` задайте `S3_BUCKET` и регион `AWS_REGION`. Для внешнего S3-совместимого хранилища задайте также `S3_ENDPOINT_URL`, доступный из контейнеров. При заданном endpoint используется адресация бакета в пути URL. Клиент использует стандартные учётные данные AWS, в том числе `AWS_ACCESS_KEY_ID`, `AWS_SECRET_ACCESS_KEY` и `AWS_SESSION_TOKEN` при использовании временных ключей. Все сервисы используют объекты под префиксом `analysis/<tenant_id>/`.
+
+S3-поток рассчитан на новые запуски анализа. Перед переключением текущего стенда дождитесь завершения активных заданий старой версии. Для проверки новой схемы используйте новую заявку.
+
 Для создания базы данных Gateway в уже запущенном PostgreSQL:
 
 ```bash
-docker compose exec postgres psql -U piapav_user -d postgres -c "CREATE DATABASE gateway_db OWNER piapav_user;"
+docker compose -f compose.yaml exec postgres psql -U piapav_user -d postgres -c "CREATE DATABASE gateway_db OWNER piapav_user;"
 ```
 
 Таблицы Gateway создаются автоматически при запуске приложения.
@@ -89,19 +116,19 @@ docker compose exec postgres psql -U piapav_user -d postgres -c "CREATE DATABASE
 Из директории `backend`:
 
 ```bash
-docker compose up -d --build
+docker compose -f compose.yaml up -d --build
 ```
 
 Проверка состояния контейнеров:
 
 ```bash
-docker compose ps
+docker compose -f compose.yaml ps
 ```
 
 Просмотр логов:
 
 ```bash
-docker compose logs -f gateway parser metrics harness
+docker compose -f compose.yaml logs -f gateway parser metrics harness
 ```
 
 ### Доступные интерфейсы

@@ -9,6 +9,8 @@ from datetime import timedelta, timezone
 from typing import Mapping
 
 from ..contracts import EventEnvelope, Failure, MetricsDescriptor, MetricsReady, Producer, from_mapping, to_mapping
+from ..contracts.commands import GraphReadyV2
+from ..contracts.events import MetricsReadyV2
 from .errors import (ApplicationError, ArtifactConflictError, ErrorDisposition, GraphChecksumMismatchError,
                      GraphFingerprintMismatchError, IdempotencyPayloadConflictError)
 from .models import ClaimDisposition, DeliveryContext, DeliveryDecision, ProcessingState
@@ -21,6 +23,7 @@ logger = logging.getLogger(__name__)
 class HandlerConfig:
     producer: Producer
     lease_duration: timedelta = timedelta(minutes=5)
+    input_event_type: str = "graph.ready.v1"
 
 
 class MetricsHandler:
@@ -37,7 +40,7 @@ class MetricsHandler:
     def __call__(self, wire: Mapping[str, object], context: DeliveryContext) -> DeliveryDecision:
         try:
             event = from_mapping(wire)
-            if event.event_type != "graph.ready.v1" or event.schema_version != 1:
+            if event.event_type != self._config.input_event_type:
                 return DeliveryDecision.REJECT
             if event.tenant_id != context.authorized_tenant_id:
                 return DeliveryDecision.REJECT
@@ -79,9 +82,11 @@ class MetricsHandler:
             logger.exception("Metrics processing failed")
             return DeliveryDecision.RETRY
         try:
-            graph = event.payload.graph
+            payload = event.payload
+            graph = payload.graph
+            remote = isinstance(payload, GraphReadyV2)
             artifact_key = "metrics/" + hashlib.sha256(f"{event.tenant_id}\0{event.event_id}\0{digest}".encode()).hexdigest()
-            with self._graphs.materialize(graph.uri) as graph_path:
+            with self._graphs.materialize(graph if remote else graph.uri) as graph_path:
                 raw = graph_path.read_bytes()
                 if len(raw) != graph.size_bytes or hashlib.sha256(raw).hexdigest() != graph.sha256:
                     raise GraphChecksumMismatchError("Graph artifact does not match its descriptor")
@@ -96,11 +101,15 @@ class MetricsHandler:
                     if (descriptor.size_bytes != len(artifact_bytes)
                             or descriptor.sha256 != hashlib.sha256(artifact_bytes).hexdigest()):
                         raise ArtifactConflictError("Stored metrics descriptor does not match canonical content")
-            ready = self._envelope(event, "metrics.ready.v1", MetricsReady(
-                source_uri=event.payload.source_uri, graph=graph,
-                metrics=MetricsDescriptor(descriptor.uri, descriptor.sha256, descriptor.size_bytes, 1, 4, fingerprint),
-                source_index=event.payload.source_index,
-            ))
+            metrics = MetricsDescriptor(descriptor.uri, descriptor.sha256, descriptor.size_bytes, 1, 4, fingerprint)
+            if remote:
+                ready = self._envelope(event, "metrics.ready.v2", MetricsReadyV2(
+                    payload.source, graph, metrics, payload.source_index,
+                ), version=2)
+            else:
+                ready = self._envelope(event, "metrics.ready.v1", MetricsReady(
+                    payload.source_uri, graph, metrics, payload.source_index,
+                ))
         except ApplicationError as error:
             if error.disposition is not ErrorDisposition.FAILURE:
                 return self._decision(error)
@@ -121,9 +130,9 @@ class MetricsHandler:
             logger.exception("Metrics processing failed")
             return DeliveryDecision.RETRY
 
-    def _envelope(self, source: EventEnvelope, event_type: str, payload: object) -> EventEnvelope:
+    def _envelope(self, source: EventEnvelope, event_type: str, payload: object, *, version: int = 1) -> EventEnvelope:
         occurred_at = self._clock.now().astimezone(timezone.utc).isoformat().replace("+00:00", "Z")
-        return EventEnvelope(self._ids.new_event_id(), event_type, 1, occurred_at,
+        return EventEnvelope(self._ids.new_event_id(), event_type, version, occurred_at,
                              source.correlation_id, source.event_id, source.tenant_id, self._config.producer, payload)
 
     def _persist_failure(self, key: str, token: str, source: EventEnvelope, error: ApplicationError) -> DeliveryDecision:

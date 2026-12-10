@@ -17,6 +17,7 @@ from harness_service.harness_handler import (
     InputMaterializer,
     Producer,
     ResultStore,
+    SnapshotMaterializer,
 )
 from harness_service.harness_runner import HarnessRunner
 
@@ -25,7 +26,7 @@ async def build_handler(
     *,
     llm_url: str,
     llm_api_key: str,
-    materializer: InputMaterializer,
+    materializer: InputMaterializer | SnapshotMaterializer,
     result_store: ResultStore,
     idempotency: IdempotencyStore,
     publisher: EventPublisher,

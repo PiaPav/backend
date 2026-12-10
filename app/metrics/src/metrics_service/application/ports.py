@@ -6,6 +6,7 @@ from pathlib import Path
 from typing import Callable, Mapping, Protocol, TypeAlias
 
 from ..contracts import EventEnvelope
+from ..contracts.commands import GraphDescriptor
 from .models import ArtifactDescriptor, ClaimResult, DeliveryContext, DeliveryDecision, ProcessingRecord
 
 DeliveryHandler: TypeAlias = Callable[[Mapping[str, object], DeliveryContext], DeliveryDecision]
@@ -43,7 +44,7 @@ class EventIdGenerator(Protocol):
 
 
 class GraphInputResolver(Protocol):
-    def materialize(self, graph_uri: str) -> AbstractContextManager[Path]: ...
+    def materialize(self, graph: str | GraphDescriptor) -> AbstractContextManager[Path]: ...
 
 
 class MetricsStagingArea(Protocol):

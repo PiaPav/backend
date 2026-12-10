@@ -8,7 +8,7 @@ from datetime import datetime
 from typing import Mapping
 
 _RFC3339_UTC = re.compile(
-    r"^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d+)?Z$"
+    r"^\d{4}-\d{2}-\d{2}T(?:[01][0-9]|2[0-3]):\d{2}:\d{2}(?:\.\d+)?Z$"
 )
 
 
@@ -119,7 +119,7 @@ class EventEnvelope:
     def __post_init__(self) -> None:
         require_string(self.event_id, "event_id")
         require_string(self.event_type, "event_type")
-        require_literal_int(self.schema_version, 1, "schema_version")
+        require_literal_int(self.schema_version, 2 if self.event_type.endswith(".v2") else 1, "schema_version")
         require_timestamp(self.occurred_at)
         require_string(self.correlation_id, "correlation_id")
         require_string(self.causation_id, "causation_id")
@@ -128,11 +128,13 @@ class EventEnvelope:
             raise TypeError("producer must be a Producer")
 
         # Local imports avoid a module cycle while keeping direct construction strict.
-        from .commands import ParserStart
-        from .events import Failure, GraphReady
+        from .commands import ParserStart, ParserStartV2
+        from .events import Failure, GraphReady, GraphReadyV2
         payload_types = {
             "parser.start.v1": ParserStart,
+            "parser.start.v2": ParserStartV2,
             "graph.ready.v1": GraphReady,
+            "graph.ready.v2": GraphReadyV2,
             "parser.failed.v1": Failure,
         }
         payload_type = payload_types.get(self.event_type)
@@ -162,7 +164,7 @@ def parse_envelope_fields(value: object) -> tuple[Mapping[str, object], dict[str
     fields: dict[str, object] = {
         "event_id": require_string(mapping["event_id"], "event_id"),
         "event_type": require_string(mapping["event_type"], "event_type"),
-        "schema_version": require_literal_int(mapping["schema_version"], 1, "schema_version"),
+        "schema_version": require_int(mapping["schema_version"], "schema_version"),
         "occurred_at": require_timestamp(mapping["occurred_at"]),
         "correlation_id": require_string(mapping["correlation_id"], "correlation_id"),
         "causation_id": require_string(mapping["causation_id"], "causation_id"),

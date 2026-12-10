@@ -3,7 +3,9 @@ import logging
 import os
 
 from pathlib import Path
+from tempfile import TemporaryDirectory
 
+from artifact_storage import S3Store
 from infrastructure.broker import RabbitMQManager
 from infrastructure.broker_adapters import (
     SyncPublisher,
@@ -11,7 +13,7 @@ from infrastructure.broker_adapters import (
     declare_topology,
 )
 
-from .composition import LocalSettings, build_application
+from .composition import build_s3_application
 from .application.models import DeliveryContext
 
 
@@ -25,23 +27,19 @@ async def main():
     try:
         await declare_topology(broker)
 
-        settings = LocalSettings(
-            source_root=Path("/data/sources"),
-            staging_root=Path("/data/staging/parser"),
-            artifact_root=Path("/data/graphs"),
-            idempotency_database=Path("/state/parser.db"),
-            producer_version="1",
-        )
-
-        handler = build_application(settings, publisher=SyncPublisher(broker))
-
-        context = DeliveryContext(authorized_tenant_id=os.environ["TENANT_ID"])
-
-        await broker.consume(queue_name="parser.input", routing_key="parser.start.v1", handler=sync_consumer(handler, context))
-
-        logging.info("Parser is ready")
-
-        await asyncio.Event().wait()
+        tenant_id = os.environ["TENANT_ID"]
+        store = S3Store.from_env()
+        context = DeliveryContext(authorized_tenant_id=tenant_id)
+        with TemporaryDirectory(prefix="parser-staging-") as temporary:
+            handler = build_s3_application(
+                store=store, tenant_id=tenant_id, staging_root=Path(temporary),
+                idempotency_database=Path("/state/parser.db"), publisher=SyncPublisher(broker),
+            )
+            await broker.consume(
+                queue_name="parser.input.v2", routing_key="parser.start.v2", handler=sync_consumer(handler, context),
+            )
+            logging.info("Parser is ready")
+            await asyncio.Event().wait()
 
     finally:
         await broker.close()

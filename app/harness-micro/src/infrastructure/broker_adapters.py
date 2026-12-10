@@ -1,17 +1,19 @@
 import asyncio
 import logging
 
+from harness_service.harness_handler import METRICS_READY_EVENT
 from infrastructure.broker.interface import DeliveryDecision
 
 
 logger = logging.getLogger(__name__)
+HARNESS_INPUT_QUEUE = "harness.input.v2"
 
 
 async def declare_topology(broker):
     bindings = (
-        ("parser.input", "parser.start.v1"),
-        ("metrics.input", "graph.ready.v1"),
-        ("harness.input", "metrics.ready.v1"),
+        ("parser.input.v2", "parser.start.v2"),
+        ("metrics.input.v2", "graph.ready.v2"),
+        (HARNESS_INPUT_QUEUE, METRICS_READY_EVENT),
         ("results", "harness.completed.v1"),
         ("errors", "*.failed.v1"),
     )

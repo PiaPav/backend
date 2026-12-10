@@ -60,6 +60,8 @@ def parse_project_with_source_index(
     source_path: Path,
     graph_output_path: Path,
     source_index_output_path: Path,
+    *,
+    source_index_root: str | None = None,
 ) -> tuple[Path, Path]:
     """Analyze a project and atomically save its Graph DTO and source index.
 
@@ -76,6 +78,8 @@ def parse_project_with_source_index(
         raise ValueError("graph and source index output paths must differ")
     analyzer = ProjectAnalyzer(source_path)
     _, source_index = analyzer.analyze_with_source_index()
+    if source_index_root is not None:
+        source_index["project"]["root"] = source_index_root
     graph = build_graph_v1(analyzer.index)
     graph_path = _save_json(graph, graph_output_path)
     index_path = _save_json(source_index, source_index_output_path)

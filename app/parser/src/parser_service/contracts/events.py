@@ -4,6 +4,8 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 
+from artifact_storage import SourceDescriptor, StoredObject
+
 from .envelope import (
     require_bool, require_hash, require_int, require_keys, require_literal_int,
     require_mapping, require_string,
@@ -110,6 +112,34 @@ class GraphReady:
         if self.source_index is not None:
             result["source_index"] = self.source_index.to_mapping()
         return result
+
+
+@dataclass(frozen=True)
+class GraphReadyV2:
+    source: SourceDescriptor
+    graph: GraphDescriptor
+    source_index: SourceIndexDescriptor
+
+    def __post_init__(self) -> None:
+        StoredObject(self.graph.uri, self.graph.sha256, self.graph.size_bytes)
+        StoredObject(self.source_index.uri, self.source_index.sha256, self.source_index.size_bytes)
+
+    @classmethod
+    def from_mapping(cls, value: object) -> "GraphReadyV2":
+        mapping = require_mapping(value, "payload")
+        require_keys(mapping, {"source", "graph", "source_index"}, "payload")
+        return cls(
+            SourceDescriptor.from_mapping(mapping["source"]),
+            GraphDescriptor.from_mapping(mapping["graph"]),
+            SourceIndexDescriptor.from_mapping(mapping["source_index"]),
+        )
+
+    def to_mapping(self) -> dict[str, object]:
+        return {
+            "source": self.source.to_mapping(),
+            "graph": self.graph.to_mapping(),
+            "source_index": self.source_index.to_mapping(),
+        }
 
 
 @dataclass(frozen=True)

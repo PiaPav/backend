@@ -28,7 +28,11 @@ class Account(SQLBase):
     email: Mapped[str] = mapped_column(String(250), nullable=True, default=None)
     role: Mapped[str] = mapped_column(String(16), nullable=False, default=AccountRole.USER.value,
                                       server_default=AccountRole.USER.value)
-    monthly_token_limit: Mapped[int | None] = mapped_column(BigInteger, nullable=True)
+    monthly_token_limit: Mapped[int | None] = mapped_column(
+        BigInteger,
+        nullable=True,
+        server_default="0",
+    )
 
     @staticmethod
     async def create_account(create_data: AccountCreateData) -> "Account":

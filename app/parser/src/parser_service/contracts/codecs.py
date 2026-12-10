@@ -4,15 +4,21 @@ from __future__ import annotations
 
 import json
 
-from .commands import ParserStart
+from .commands import ParserStart, ParserStartV2
 from .envelope import EventEnvelope, parse_envelope_fields, require_mapping
-from .events import Failure, GraphReady
+from .events import Failure, GraphReady, GraphReadyV2
 
 PARSER_START = "parser.start.v1"
 GRAPH_READY = "graph.ready.v1"
 PARSER_FAILED = "parser.failed.v1"
 
-_PAYLOADS = {PARSER_START: ParserStart, GRAPH_READY: GraphReady, PARSER_FAILED: Failure}
+_PAYLOADS = {
+    PARSER_START: ParserStart,
+    "parser.start.v2": ParserStartV2,
+    GRAPH_READY: GraphReady,
+    "graph.ready.v2": GraphReadyV2,
+    PARSER_FAILED: Failure,
+}
 
 
 def from_mapping(value: object) -> EventEnvelope:

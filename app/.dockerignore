@@ -1,6 +1,7 @@
 **/.venv
 **/.git
 **/.env
+harness-micro/**/config-local.yml
 **/__pycache__
 **/*.pyc
 **/.pytest_cache

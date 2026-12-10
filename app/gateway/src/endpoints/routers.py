@@ -25,6 +25,7 @@ async def lifespan(app: FastAPI):
         async with DataManager.engine.begin() as conn:
             await conn.execute(text("ALTER TABLE accounts ADD COLUMN IF NOT EXISTS monthly_token_limit BIGINT"))
             await conn.execute(text("ALTER TABLE projects ADD COLUMN IF NOT EXISTS harness_unique_id BIGINT"))
+            await conn.execute(text("ALTER TABLE projects ADD COLUMN IF NOT EXISTS result_descriptor JSONB"))
             await conn.execute(text("CREATE INDEX IF NOT EXISTS ix_projects_harness_unique_id ON projects (harness_unique_id)"))
 
         await broker_manager.connect(prefetch_count=1)
