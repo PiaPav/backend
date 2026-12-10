@@ -3,9 +3,12 @@
 from dataclasses import dataclass
 from pathlib import Path
 
+from artifact_storage import S3Store
+
 from .adapters.canonical_core import CanonicalGraphValidator, CanonicalParserGateway
 from .adapters.filesystem import LocalGraphArtifactStore, LocalGraphStagingArea, LocalSourceResolver
 from .adapters.runtime import UUIDEventIdGenerator, UtcClock
+from .adapters.s3 import S3GraphArtifactStore, S3SourceResolver
 from .adapters.sqlite_idempotency import SQLiteIdempotencyStore
 from .application.handler import HandlerConfig, ParserHandler
 from .application.ports import Clock, EventIdGenerator, EventPublisher, InputSignalSource
@@ -50,4 +53,17 @@ def build_runtime(settings: LocalSettings, *, source: InputSignalSource,
                           observer=observer)
 
 
-__all__ = ["LocalSettings", "build_application", "build_runtime"]
+def build_s3_application(*, store: S3Store, tenant_id: str, staging_root: Path,
+                         idempotency_database: Path, publisher: EventPublisher) -> ParserHandler:
+    clock = UtcClock()
+    return ParserHandler(
+        config=HandlerConfig(Producer("parser-service", "2"), input_event_type="parser.start.v2"),
+        clock=clock, ids=UUIDEventIdGenerator(), publisher=publisher,
+        idempotency=SQLiteIdempotencyStore(idempotency_database, now=clock.now),
+        sources=S3SourceResolver(store, tenant_id), staging=LocalGraphStagingArea(staging_root),
+        artifacts=S3GraphArtifactStore(store, tenant_id),
+        parser=CanonicalParserGateway(source_index_root="."), validator=CanonicalGraphValidator(),
+    )
+
+
+__all__ = ["LocalSettings", "build_application", "build_runtime", "build_s3_application"]

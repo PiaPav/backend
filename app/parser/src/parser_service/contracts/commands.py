@@ -4,6 +4,8 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 
+from artifact_storage import SourceDescriptor
+
 from .envelope import require_keys, require_literal_int, require_mapping, require_string
 
 
@@ -53,3 +55,21 @@ class ParserStart:
 
     def to_mapping(self) -> dict[str, object]:
         return {"source_uri": self.source_uri, "requested_graph": self.requested_graph.to_mapping()}
+
+
+@dataclass(frozen=True)
+class ParserStartV2:
+    source: SourceDescriptor
+    requested_graph: RequestedGraph
+
+    @classmethod
+    def from_mapping(cls, value: object) -> "ParserStartV2":
+        mapping = require_mapping(value, "payload")
+        require_keys(mapping, {"source", "requested_graph"}, "payload")
+        return cls(
+            SourceDescriptor.from_mapping(mapping["source"]),
+            RequestedGraph.from_mapping(mapping["requested_graph"]),
+        )
+
+    def to_mapping(self) -> dict[str, object]:
+        return {"source": self.source.to_mapping(), "requested_graph": self.requested_graph.to_mapping()}

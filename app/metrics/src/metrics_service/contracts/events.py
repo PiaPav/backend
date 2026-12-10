@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
+
+from artifact_storage import SourceDescriptor, StoredObject
 from .commands import GraphDescriptor, SourceIndexDescriptor
 from .envelope import require_bool, require_hash, require_int, require_keys, require_literal_int, require_mapping, require_string
 
@@ -91,6 +93,39 @@ class MetricsReady:
         if self.source_index is not None:
             result["source_index"] = self.source_index.to_mapping()
         return result
+
+@dataclass(frozen=True)
+class MetricsReadyV2:
+    source: SourceDescriptor
+    graph: GraphDescriptor
+    metrics: MetricsDescriptor
+    source_index: SourceIndexDescriptor
+
+    def __post_init__(self) -> None:
+        if self.graph.graph_fingerprint != self.metrics.graph_fingerprint:
+            raise ValueError("Graph fingerprints differ")
+        for descriptor in (self.graph, self.metrics, self.source_index):
+            StoredObject(descriptor.uri, descriptor.sha256, descriptor.size_bytes)
+
+    @classmethod
+    def from_mapping(cls, value: object) -> "MetricsReadyV2":
+        mapping = require_mapping(value, "payload")
+        require_keys(mapping, {"source", "graph", "metrics", "source_index"}, "payload")
+        return cls(
+            SourceDescriptor.from_mapping(mapping["source"]),
+            GraphDescriptor.from_mapping(mapping["graph"]),
+            MetricsDescriptor.from_mapping(mapping["metrics"]),
+            SourceIndexDescriptor.from_mapping(mapping["source_index"]),
+        )
+
+    def to_mapping(self) -> dict[str, object]:
+        return {
+            "source": self.source.to_mapping(),
+            "graph": self.graph.to_mapping(),
+            "metrics": self.metrics.to_mapping(),
+            "source_index": self.source_index.to_mapping(),
+        }
+
 
 @dataclass(frozen=True)
 class Failure:

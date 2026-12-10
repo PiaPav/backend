@@ -89,9 +89,9 @@ class ProcessingRecord:
         if self.lease_expires_at is not None:
             raise ValueError("post-claim record must not have a lease")
         ready = self.state in {ProcessingState.SAVED, ProcessingState.PUBLISHED}
-        expected = "graph.ready.v1" if ready else "parser.failed.v1"
-        if self.output_event.event_type != expected:
-            raise ValueError(f"{self.state.value} requires {expected}")
+        expected = ("graph.ready.v1", "graph.ready.v2") if ready else ("parser.failed.v1",)
+        if self.output_event.event_type not in expected:
+            raise ValueError(f"{self.state.value} requires {' or '.join(expected)}")
         if not ready and self.output_event.payload.retryable is not False:
             raise ValueError("persisted failure must not be retryable")
 

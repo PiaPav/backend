@@ -18,7 +18,7 @@ EXPECTED_SIGNATURES = {
     },
     "Clock": {"now": ("self",)},
     "EventIdGenerator": {"new_event_id": ("self",)},
-    "SourceResolver": {"materialize": ("self", "source_uri")},
+    "SourceResolver": {"materialize": ("self", "source")},
     "GraphStagingArea": {"create_target": ("self", "artifact_key")},
     "GraphArtifactStore": {"save": ("self", "staged_path", "artifact_key")},
     "ParserGateway": {"parse": ("self", "source_path", "graph_output_path", "source_index_output_path")},
@@ -44,6 +44,7 @@ def test_protocol_surface_and_mutation_claim_tokens_are_exact():
 def test_application_modules_have_only_own_contract_and_stdlib_dependencies():
     application = Path(__file__).parents[1] / "application"
     forbidden = ("metrics_service", "views", "infrastructure", "parser.logic", "metrics.logic")
+    own_contracts = {"contracts", "contracts.commands", "contracts.events"}
     violations = []
     for source_path in application.glob("*.py"):
         tree = ast.parse(source_path.read_text(encoding="utf-8"))
@@ -52,6 +53,7 @@ def test_application_modules_have_only_own_contract_and_stdlib_dependencies():
                 statement = ast.unparse(node)
                 if any(name in statement for name in forbidden):
                     violations.append(f"{source_path.name}: {statement}")
-                if isinstance(node, ast.ImportFrom) and node.level and node.level != 1 and node.module != "contracts":
+                if (isinstance(node, ast.ImportFrom) and node.level > 1
+                        and (node.level != 2 or node.module not in own_contracts)):
                     violations.append(f"{source_path.name}: unexpected service import {statement}")
     assert not violations, "forbidden application imports:\n" + "\n".join(violations)

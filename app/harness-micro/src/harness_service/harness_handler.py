@@ -5,13 +5,14 @@ from __future__ import annotations
 import hashlib
 import json
 import re
-from contextlib import AbstractContextManager
+from contextlib import AbstractAsyncContextManager, AbstractContextManager, asynccontextmanager
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from enum import StrEnum
 from pathlib import Path
-from typing import Mapping, Protocol
+from typing import Mapping, Protocol, runtime_checkable
 
+from artifact_storage import SourceDescriptor
 from core_server.interfaces.errors import InvalidHarnessInput
 from harness_service.harness_runner import HarnessRequest, HarnessRunner
 import logging
@@ -23,6 +24,7 @@ _ENVELOPE_FIELDS = {
     "event_id", "event_type", "schema_version", "occurred_at",
     "correlation_id", "causation_id", "tenant_id", "producer", "payload",
 }
+METRICS_READY_EVENT = "metrics.ready.v2"
 
 
 class DeliveryDecision(StrEnum):
@@ -158,6 +160,7 @@ class HarnessStart:
     graph_profiles: GraphProfilesDescriptor
     metrics_profiles: MetricsProfilesDescriptor
     source_index: SourceIndexDescriptor
+    source: SourceDescriptor | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -189,6 +192,14 @@ class InputMaterializer(Protocol):
         metrics_profiles: MetricsProfilesDescriptor,
         source_index: SourceIndexDescriptor,
     ) -> AbstractContextManager[MaterializedInputs]: ...
+
+
+@runtime_checkable
+class SnapshotMaterializer(Protocol):
+    def materialize_snapshot(
+        self, *, tenant_id: str, source: SourceDescriptor, graph_profiles: GraphProfilesDescriptor,
+        metrics_profiles: MetricsProfilesDescriptor, source_index: SourceIndexDescriptor,
+    ) -> AbstractAsyncContextManager[MaterializedInputs]: ...
 
 
 class ResultStore(Protocol):
@@ -257,7 +268,7 @@ class HarnessHandler:
     EXPECTED_SCHEMA_VERSION = 1
 
     def __init__(
-        self, *, runner: HarnessRunner, materializer: InputMaterializer,
+        self, *, runner: HarnessRunner, materializer: InputMaterializer | SnapshotMaterializer,
         result_store: ResultStore, idempotency: IdempotencyStore,
         publisher: EventPublisher, producer: Producer | None = None,
         clock: Clock | None = None,
@@ -294,11 +305,7 @@ class HarnessHandler:
             return await self._republish_saved(key, claim)
 
         try:
-            with self._materializer.materialize(
-                source_uri=event.source_uri, graph_profiles=event.graph_profiles,
-                metrics_profiles=event.metrics_profiles,
-                source_index=event.source_index,
-            ) as inputs:
+            async with self._materialize(event) as inputs:
                 result = await self._runner.execute(HarnessRequest(
                     tenant_id=event.tenant_id,
                     event_id=event.event_id,
@@ -308,8 +315,12 @@ class HarnessHandler:
                     graph_fingerprint=inputs.graph_fingerprint,
                     project_fingerprint=inputs.project_fingerprint,
                 ))
+            result_event_id = event.event_id
+            if event.source is not None:
+                # Recovery may reuse only a result for the same validated input.
+                result_event_id = f"{event.event_id}:{payload_digest}"
             descriptor = await self._result_store.save(
-                tenant_id=event.tenant_id, event_id=event.event_id,
+                tenant_id=event.tenant_id, event_id=result_event_id,
                 content=result.content,
             )
             output_event = self._make_completed_event(event, descriptor, getattr(result, "unique_id", None))
@@ -333,6 +344,27 @@ class HarnessHandler:
         except Exception:
             return DeliveryDecision.RETRY
 
+    @asynccontextmanager
+    async def _materialize(self, event: HarnessStart):
+        materializer = self._materializer
+        if isinstance(materializer, SnapshotMaterializer):
+            if event.source is None:
+                raise RejectedInputError("Source snapshot descriptor is required")
+            async with materializer.materialize_snapshot(
+                tenant_id=event.tenant_id, source=event.source, graph_profiles=event.graph_profiles,
+                metrics_profiles=event.metrics_profiles, source_index=event.source_index,
+            ) as inputs:
+                yield inputs
+            return
+
+        if event.source is not None:
+            raise RejectedInputError("Source snapshot requires an S3 materializer")
+        with materializer.materialize(
+            source_uri=event.source_uri, graph_profiles=event.graph_profiles,
+            metrics_profiles=event.metrics_profiles, source_index=event.source_index,
+        ) as inputs:
+            yield inputs
+
     async def _republish_saved(self, key: str, claim: Claim) -> DeliveryDecision:
         try:
             await self._publisher.publish(claim.output_event)  # type: ignore[arg-type]
@@ -354,8 +386,15 @@ class HarnessHandler:
         _exact_keys(producer_data, {"service", "version"}, "producer")
         payload = _mapping(wire.get("payload"), "payload")
         legacy_fields = {"source_uri", "graph", "metrics", "source_index"}
+        snapshot_fields = {"source", "graph", "metrics", "source_index"}
         profile_fields = {"source_uri", "graph_profiles", "metrics_profiles", "source_index"}
-        if set(payload) == legacy_fields:
+        source = None
+        if set(payload) == snapshot_fields:
+            try:
+                source = SourceDescriptor.from_mapping(_mapping(payload["source"], "source"))
+            except ValueError as error:
+                raise InvalidEventError("Invalid source snapshot descriptor") from error
+        if set(payload) in (legacy_fields, snapshot_fields):
             graph = self._parse_graph(_mapping(payload["graph"], "graph"))
             metrics = self._parse_metrics(_mapping(payload["metrics"], "metrics"))
             graph_profiles = GraphProfilesDescriptor(
@@ -394,9 +433,9 @@ class HarnessHandler:
             tenant_id=_nonempty(wire.get("tenant_id"), "tenant_id"),
             producer=Producer(_nonempty(producer_data["service"], "producer.service"),
                               _nonempty(producer_data["version"], "producer.version")),
-            source_uri=_nonempty(payload["source_uri"], "source_uri"),
+            source_uri=source.uri if source is not None else _nonempty(payload["source_uri"], "source_uri"),
             graph_profiles=graph_profiles, metrics_profiles=metrics_profiles,
-            source_index=source_index,
+            source_index=source_index, source=source,
         )
 
     @staticmethod
@@ -507,6 +546,30 @@ class HarnessHandler:
         }
 
 
+def to_harness_event(event: Mapping[str, object]) -> dict[str, object]:
+    _exact_keys(event, _ENVELOPE_FIELDS, "envelope")
+    if event["event_type"] != METRICS_READY_EVENT:
+        raise InvalidEventError("Unsupported metrics event type")
+    if _integer(event["schema_version"], "schema_version") != 2:
+        raise InvalidEventError("Metrics event schema_version must be 2")
+    payload = _mapping(event["payload"], "payload")
+    _exact_keys(payload, {"source", "graph", "metrics", "source_index"}, "payload")
+    event_id = _nonempty(event["event_id"], "event_id")
+    _nonempty(event["causation_id"], "causation_id")
+    producer = _mapping(event["producer"], "producer")
+    _exact_keys(producer, {"service", "version"}, "producer")
+    _nonempty(producer["service"], "producer.service")
+    _nonempty(producer["version"], "producer.version")
+    return {
+        **event,
+        "event_id": f"{event_id}:harness-start",
+        "event_type": HarnessHandler.EXPECTED_EVENT_TYPE,
+        "schema_version": HarnessHandler.EXPECTED_SCHEMA_VERSION,
+        "causation_id": event_id,
+        "producer": {"service": "harness-adapter", "version": "1"},
+    }
+
+
 def _mapping(value: object, name: str) -> Mapping[str, object]:
     if not isinstance(value, Mapping) or any(type(key) is not str for key in value):
         raise InvalidEventError(f"{name} must be an object with string keys")
@@ -575,5 +638,5 @@ __all__ = [
     "HarnessStart", "IdempotencyStore", "InputMaterializer", "InvalidEventError",
     "MaterializedInputs", "MetricsDescriptor", "MetricsProfilesDescriptor", "PayloadConflictError",
     "Producer", "ProfileArtifactDescriptor",
-    "RejectedInputError", "ResultStore", "SourceIndexDescriptor", "UtcClock",
+    "RejectedInputError", "ResultStore", "SnapshotMaterializer", "SourceIndexDescriptor", "UtcClock",
 ]

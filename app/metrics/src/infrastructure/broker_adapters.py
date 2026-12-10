@@ -10,9 +10,9 @@ logger = logging.getLogger(__name__)
 
 async def declare_topology(broker):
     bindings = (
-        ("parser.input", "parser.start.v1"),
-        ("metrics.input", "graph.ready.v1"),
-        ("harness.input", "metrics.ready.v1"),
+        ("parser.input.v2", "parser.start.v2"),
+        ("metrics.input.v2", "graph.ready.v2"),
+        ("harness.input.v2", "metrics.ready.v2"),
         ("results", "harness.completed.v1"),
         ("errors", "*.failed.v1"),
     )

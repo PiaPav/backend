@@ -10,6 +10,8 @@ from typing import Mapping
 
 from ..contracts import (EventEnvelope, Failure, GraphDescriptor, GraphReady, Producer,
                          SourceIndexDescriptor, from_mapping, to_mapping)
+from ..contracts.commands import ParserStartV2
+from ..contracts.events import GraphReadyV2
 from .errors import ApplicationError, ArtifactConflictError, ErrorDisposition, IdempotencyPayloadConflictError
 from .models import ClaimDisposition, DeliveryContext, DeliveryDecision, ProcessingState
 from .ports import Clock, EventIdGenerator, EventPublisher, GraphArtifactStore, GraphStagingArea, GraphValidator, IdempotencyStore, ParserGateway, SourceResolver
@@ -23,6 +25,7 @@ logger = logging.getLogger(__name__)
 class HandlerConfig:
     producer: Producer
     lease_duration: timedelta = timedelta(minutes=5)
+    input_event_type: str = "parser.start.v1"
 
 
 class ParserHandler:
@@ -39,7 +42,7 @@ class ParserHandler:
     def __call__(self, wire: Mapping[str, object], context: DeliveryContext) -> DeliveryDecision:
         try:
             event = from_mapping(wire)
-            if event.event_type != "parser.start.v1" or event.schema_version != 1:
+            if event.event_type != self._config.input_event_type:
                 return DeliveryDecision.REJECT
             if event.tenant_id != context.authorized_tenant_id:
                 return DeliveryDecision.REJECT
@@ -81,9 +84,11 @@ class ParserHandler:
             logger.exception("Parser processing failed")
             return DeliveryDecision.RETRY
         try:
+            payload = event.payload
+            remote = isinstance(payload, ParserStartV2)
             artifact_key = "graph/" + hashlib.sha256(f"{event.tenant_id}\0{event.event_id}\0{digest}".encode()).hexdigest()
             source_index_key = artifact_key.replace("graph/", "source-index/", 1)
-            with (self._sources.materialize(event.payload.source_uri) as source,
+            with (self._sources.materialize(payload.source if remote else payload.source_uri) as source,
                   self._staging.create_target(artifact_key) as graph_target,
                   self._staging.create_target(source_index_key) as source_index_target):
                 output, source_index_output = self._parser.parse(
@@ -102,10 +107,15 @@ class ParserHandler:
                         or source_index_descriptor.size_bytes != len(source_index_bytes)
                         or source_index_descriptor.sha256 != hashlib.sha256(source_index_bytes).hexdigest()):
                     raise ArtifactConflictError("Stored graph descriptor does not match canonical content")
-            ready = self._envelope(event, "graph.ready.v1", GraphReady(event.payload.source_uri, GraphDescriptor(
-                descriptor.uri, descriptor.sha256, descriptor.size_bytes, 1, 7, fingerprint),
-                SourceIndexDescriptor(source_index_descriptor.uri, source_index_descriptor.sha256,
-                                      source_index_descriptor.size_bytes, 1, project_fingerprint)))
+            graph = GraphDescriptor(descriptor.uri, descriptor.sha256, descriptor.size_bytes, 1, 7, fingerprint)
+            source_index = SourceIndexDescriptor(
+                source_index_descriptor.uri, source_index_descriptor.sha256,
+                source_index_descriptor.size_bytes, 1, project_fingerprint,
+            )
+            if remote:
+                ready = self._envelope(event, "graph.ready.v2", GraphReadyV2(payload.source, graph, source_index), version=2)
+            else:
+                ready = self._envelope(event, "graph.ready.v1", GraphReady(payload.source_uri, graph, source_index))
         except ApplicationError as error:
             if error.disposition is not ErrorDisposition.FAILURE:
                 return self._decision(error)
@@ -126,9 +136,9 @@ class ParserHandler:
             logger.exception("Parser processing failed")
             return DeliveryDecision.RETRY
 
-    def _envelope(self, source: EventEnvelope, event_type: str, payload: object) -> EventEnvelope:
+    def _envelope(self, source: EventEnvelope, event_type: str, payload: object, *, version: int = 1) -> EventEnvelope:
         occurred_at = self._clock.now().astimezone(timezone.utc).isoformat().replace("+00:00", "Z")
-        return EventEnvelope(self._ids.new_event_id(), event_type, 1, occurred_at,
+        return EventEnvelope(self._ids.new_event_id(), event_type, version, occurred_at,
                              source.correlation_id, source.event_id, source.tenant_id, self._config.producer, payload)
 
     def _persist_failure(self, key: str, token: str, source: EventEnvelope, error: ApplicationError) -> DeliveryDecision:

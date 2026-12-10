@@ -4,14 +4,20 @@ from __future__ import annotations
 
 import json
 
-from .commands import GraphReady
+from .commands import GraphReady, GraphReadyV2
 from .envelope import EventEnvelope, parse_envelope_fields, require_mapping
-from .events import Failure, MetricsReady
+from .events import Failure, MetricsReady, MetricsReadyV2
 
 GRAPH_READY = "graph.ready.v1"
 METRICS_READY = "metrics.ready.v1"
 METRICS_FAILED = "metrics.failed.v1"
-_PAYLOADS = {GRAPH_READY: GraphReady, METRICS_READY: MetricsReady, METRICS_FAILED: Failure}
+_PAYLOADS = {
+    GRAPH_READY: GraphReady,
+    "graph.ready.v2": GraphReadyV2,
+    METRICS_READY: MetricsReady,
+    "metrics.ready.v2": MetricsReadyV2,
+    METRICS_FAILED: Failure,
+}
 
 
 def from_mapping(value: object) -> EventEnvelope:

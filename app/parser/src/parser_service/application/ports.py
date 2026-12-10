@@ -5,6 +5,8 @@ from datetime import datetime
 from pathlib import Path
 from typing import Callable, Mapping, Protocol, TypeAlias
 
+from artifact_storage import SourceDescriptor
+
 from ..contracts import EventEnvelope
 from .models import ArtifactDescriptor, ClaimResult, DeliveryContext, DeliveryDecision, ProcessingRecord
 
@@ -43,7 +45,7 @@ class EventIdGenerator(Protocol):
 
 
 class SourceResolver(Protocol):
-    def materialize(self, source_uri: str) -> AbstractContextManager[Path]: ...
+    def materialize(self, source: str | SourceDescriptor) -> AbstractContextManager[Path]: ...
 
 
 class GraphStagingArea(Protocol):

@@ -7,7 +7,9 @@ from dataclasses import dataclass
 from datetime import datetime
 from typing import Mapping
 
-_RFC3339_UTC = re.compile(r"^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d+)?Z$")
+_RFC3339_UTC = re.compile(
+    r"^\d{4}-\d{2}-\d{2}T(?:[01][0-9]|2[0-3]):\d{2}:\d{2}(?:\.\d+)?Z$"
+)
 
 
 def require_mapping(value: object, name: str) -> Mapping[str, object]:
@@ -108,7 +110,7 @@ class EventEnvelope:
     def __post_init__(self) -> None:
         require_string(self.event_id, "event_id")
         require_string(self.event_type, "event_type")
-        require_literal_int(self.schema_version, 1, "schema_version")
+        require_literal_int(self.schema_version, 2 if self.event_type.endswith(".v2") else 1, "schema_version")
         require_timestamp(self.occurred_at)
         require_string(self.correlation_id, "correlation_id")
         require_string(self.causation_id, "causation_id")
@@ -116,11 +118,13 @@ class EventEnvelope:
         if type(self.producer) is not Producer:
             raise TypeError("producer must be a Producer")
 
-        from .commands import GraphReady
-        from .events import Failure, MetricsReady
+        from .commands import GraphReady, GraphReadyV2
+        from .events import Failure, MetricsReady, MetricsReadyV2
         payload_types = {
             "graph.ready.v1": GraphReady,
+            "graph.ready.v2": GraphReadyV2,
             "metrics.ready.v1": MetricsReady,
+            "metrics.ready.v2": MetricsReadyV2,
             "metrics.failed.v1": Failure,
         }
         payload_type = payload_types.get(self.event_type)
@@ -140,7 +144,7 @@ def parse_envelope_fields(value: object) -> tuple[Mapping[str, object], dict[str
     return mapping, {
         "event_id": require_string(mapping["event_id"], "event_id"),
         "event_type": require_string(mapping["event_type"], "event_type"),
-        "schema_version": require_literal_int(mapping["schema_version"], 1, "schema_version"),
+        "schema_version": require_int(mapping["schema_version"], "schema_version"),
         "occurred_at": require_timestamp(mapping["occurred_at"]),
         "correlation_id": require_string(mapping["correlation_id"], "correlation_id"),
         "causation_id": require_string(mapping["causation_id"], "causation_id"),
