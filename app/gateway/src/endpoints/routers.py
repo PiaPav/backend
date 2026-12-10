@@ -3,6 +3,7 @@ from contextlib import asynccontextmanager
 from database.api_keys import ApiKey, ApiKeyProject
 from database.datamanager import DataManager
 from database.harness_datamanager import HarnessDataManager
+from endpoints.account_token_usage import router as AccountTokenUsageRouter
 from endpoints.auth_endpoints import router as AuthRouter
 from endpoints.harness_log_endpoints import router as HarnessLogRouter, page_router as HarnessPageRouter
 from endpoints.project_endpoints import router as ProjectRouter
@@ -55,6 +56,7 @@ async def lifespan(app: FastAPI):
 app = FastAPI(title="PiaPav", lifespan=lifespan)
 
 app.include_router(AuthRouter)
+app.include_router(AccountTokenUsageRouter, prefix="/v1/account", tags=["Accounts"])
 app.include_router(ProjectRouter)
 app.include_router(HarnessLogRouter)
 app.include_router(HarnessPageRouter)
