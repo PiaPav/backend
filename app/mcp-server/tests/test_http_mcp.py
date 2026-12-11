@@ -110,3 +110,38 @@ def test_gateway_authentication_failure_is_mcp_tool_error():
                 assert "gateway-private" not in response.text
 
     asyncio.run(run())
+
+
+def test_oauth_discovery_and_token_validation(monkeypatch):
+    async def run():
+        settings = Settings(transport="streamable-http", mcp_credentials={"alice": "gateway-a"},
+            oauth_issuer="https://auth.example.com", oauth_resource="https://mcp.example.com/mcp",
+            oauth_introspection_url="https://auth.example.com/introspect",
+            oauth_client_id="resource", oauth_client_secret="private")
+        async def gateway(request):
+            assert request.headers["X-API-Key"] == "gateway-a"
+            return httpx.Response(200, json={"total": 0, "data": []})
+        app = create_http_app(create_server(settings, gateway_transport=httpx.MockTransport(gateway)), settings)
+        original = httpx.AsyncClient
+        def introspection(request):
+            return httpx.Response(200, json={"active": b"token=valid&" in request.content,
+                "iss": settings.oauth_issuer, "aud": settings.oauth_resource,
+                "sub": "alice", "scope": "piapav"})
+        def factory(*args, **kwargs):
+            return original(*args, **{**kwargs, "transport": httpx.MockTransport(introspection)})
+        async with app.app.router.lifespan_context(app.app):
+            async with original(transport=httpx.ASGITransport(app=app),
+                                base_url="http://localhost:8001", headers=HEADERS) as client:
+                monkeypatch.setattr(httpx, "AsyncClient", factory)
+                metadata = await client.get("/.well-known/oauth-protected-resource/mcp")
+                assert metadata.json()["resource"] == settings.oauth_resource
+                body = rpc("tools/call", {"name": "list_analyses", "arguments": {}})
+                missing = await client.post("/mcp", json=body)
+                assert missing.status_code == 401
+                assert "resource_metadata" in missing.headers["WWW-Authenticate"]
+                for headers in ({"X-MCP-Key": "alice"}, {"Authorization": "Bearer invalid"}):
+                    assert (await client.post("/mcp", json=body, headers=headers)).status_code == 401
+                valid = await client.post("/mcp", json=body, headers={"Authorization": "Bearer valid"})
+                assert valid.status_code == 200
+                assert not valid.json()["result"].get("isError", False)
+    asyncio.run(run())

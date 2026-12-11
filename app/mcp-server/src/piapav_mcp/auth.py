@@ -38,3 +38,63 @@ class MCPKeyMiddleware:
         scope = dict(scope)
         scope["state"] = {**scope.get("state", {}), GATEWAY_KEY_STATE: gateway_key}
         await self.app(scope, receive, send)
+
+
+class OAuthMiddleware:
+    """OAuth resource server using RFC 7662 introspection at a trusted issuer."""
+
+    def __init__(self, app, settings):
+        self.app = app
+        self.settings = settings
+        self.metadata_path = "/.well-known/oauth-protected-resource/mcp"
+
+    async def __call__(self, scope, receive, send):
+        import httpx
+        from urllib.parse import urlsplit
+
+        if scope["type"] != "http":
+            await self.app(scope, receive, send)
+            return
+        s = self.settings
+        base = urlsplit(s.oauth_resource)
+        metadata_url = f"{base.scheme}://{base.netloc}{self.metadata_path}"
+        if scope["path"] in (self.metadata_path, "/.well-known/oauth-protected-resource") and scope["method"] == "GET":
+            await JSONResponse({
+                "resource": s.oauth_resource,
+                "authorization_servers": [s.oauth_issuer],
+                "bearer_methods_supported": ["header"],
+                "scopes_supported": ["piapav"],
+            })(scope, receive, send)
+            return
+        headers = [v for k, v in scope["headers"] if k.lower() == b"authorization"]
+        challenge = f'Bearer resource_metadata="{metadata_url}", scope="piapav"'
+        key = None
+        if len(headers) == 1:
+            parts = headers[0].split()
+            if len(parts) == 2 and parts[0].lower() == b"bearer":
+                try:
+                    token = parts[1].decode("ascii")
+                    async with httpx.AsyncClient(timeout=10, follow_redirects=False, trust_env=False) as client:
+                        response = await client.post(s.oauth_introspection_url,
+                            auth=(s.oauth_client_id, s.oauth_client_secret.get_secret_value()),
+                            data={"token": token, "token_type_hint": "access_token"})
+                        response.raise_for_status()
+                        claims = response.json()
+                    if isinstance(claims, dict):
+                        aud = claims.get("aud")
+                        scopes = claims.get("scope", "")
+                        sub = claims.get("sub")
+                        if (claims.get("active") is True and claims.get("iss") == s.oauth_issuer
+                            and (aud == s.oauth_resource or isinstance(aud, list) and s.oauth_resource in aud)
+                            and isinstance(scopes, str) and "piapav" in scopes.split()
+                            and isinstance(sub, str)):
+                            key = s.mcp_credentials.get(sub)
+                except (httpx.HTTPError, ValueError, UnicodeError):
+                    pass
+        if key is None:
+            await JSONResponse({"error": "OAuth authentication required"}, status_code=401,
+                headers={"WWW-Authenticate": challenge})(scope, receive, send)
+            return
+        scope = dict(scope)
+        scope["state"] = {**scope.get("state", {}), GATEWAY_KEY_STATE: key}
+        await self.app(scope, receive, send)

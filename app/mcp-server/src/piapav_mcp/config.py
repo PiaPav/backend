@@ -20,6 +20,11 @@ class Settings(BaseModel):
     gateway_url: str = "http://localhost:8000"
     api_key: SecretStr | None = Field(default=None, repr=False)
     mcp_credentials: dict[str, SecretStr] = Field(default_factory=dict, repr=False)
+    oauth_issuer: str | None = None
+    oauth_resource: str | None = None
+    oauth_introspection_url: str | None = None
+    oauth_client_id: str | None = None
+    oauth_client_secret: SecretStr | None = Field(default=None, repr=False)
     request_timeout: PositiveSeconds = 30
     start_timeout: PositiveSeconds = 180
     poll_after_seconds: Annotated[int, Field(gt=0)] = 10
@@ -75,6 +80,17 @@ class Settings(BaseModel):
 
     @model_validator(mode="after")
     def validate_transport_credentials(self) -> "Settings":
+        oauth = (self.oauth_issuer, self.oauth_resource, self.oauth_introspection_url,
+                 self.oauth_client_id, self.oauth_client_secret)
+        if any(v is not None for v in oauth):
+            if self.transport != "streamable-http" or not all(oauth):
+                raise ValueError("All OAuth settings are required in HTTP mode")
+            for value in oauth[:3]:
+                url = httpx.URL(value)
+                if url.scheme != "https" or not url.host or url.userinfo or url.query or url.fragment:
+                    raise ValueError("OAuth URLs must be HTTPS without credentials, query or fragment")
+            if not self.oauth_resource.endswith("/mcp"):
+                raise ValueError("OAuth resource must end in /mcp")
         if self.transport == "stdio" and self.api_key is None:
             raise ValueError("PIAPAV_API_KEY is required for stdio")
         if self.transport == "streamable-http" and not self.mcp_credentials:
@@ -108,6 +124,11 @@ def load_settings(
     env = os.environ if environ is None else environ
     values: dict[str, object] = {"transport": transport}
     names = {
+        "PIAPAV_OAUTH_ISSUER": "oauth_issuer",
+        "PIAPAV_OAUTH_RESOURCE": "oauth_resource",
+        "PIAPAV_OAUTH_INTROSPECTION_URL": "oauth_introspection_url",
+        "PIAPAV_OAUTH_CLIENT_ID": "oauth_client_id",
+        "PIAPAV_OAUTH_CLIENT_SECRET": "oauth_client_secret",
         "PIAPAV_GATEWAY_URL": "gateway_url",
         "PIAPAV_API_KEY": "api_key",
         "PIAPAV_REQUEST_TIMEOUT": "request_timeout",

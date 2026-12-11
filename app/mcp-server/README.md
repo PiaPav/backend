@@ -188,3 +188,41 @@ docker run --rm --name piapav-mcp \
 от непривилегированного пользователя, слушает `0.0.0.0:8001`; наружу в примере порт опубликован
 только на localhost. Для другого адреса клиента настройте allowlist Host/Origin как описано выше.
 Основной `compose.yaml` менять не требуется, общих томов с остальными сервисами нет.
+
+## Подключение ChatGPT через OAuth (новый режим)
+
+Адаптер выступает OAuth resource server, а не authorization server. Нужен внешний
+OAuth 2.1 провайдер с Authorization Code + PKCE, metadata discovery и RFC 7662
+introspection. Настройте регистрацию клиента ChatGPT у провайдера согласно документации
+OpenAI; провайдер должен выдавать токены с audience, равной полному URL MCP,
+и scope `piapav`. Introspection должна возвращать `active`, `iss`, `aud`, `sub`, `scope`.
+
+Пример конфигурации (секреты задаются через менеджер секретов):
+
+```bash
+export PIAPAV_OAUTH_ISSUER=https://auth.example.com
+export PIAPAV_OAUTH_RESOURCE=https://mcp.example.com/mcp
+export PIAPAV_OAUTH_INTROSPECTION_URL=https://auth.example.com/introspect
+export PIAPAV_OAUTH_CLIENT_ID=piapav-resource-server
+# PIAPAV_OAUTH_CLIENT_SECRET: секрет клиента introspection
+# PIAPAV_MCP_CREDENTIALS: JSON {"<OAuth sub>": "<Gateway API key>"}
+export PIAPAV_ALLOWED_HOSTS=mcp.example.com,mcp.example.com:443
+uv run --no-sync piapav-mcp --transport streamable-http
+```
+
+В OAuth-режиме ключи отображения `PIAPAV_MCP_CREDENTIALS` — идентификаторы `sub`
+одного доверенного issuer, а не MCP-ключи. Старый X-MCP-Key отключается в этом режиме.
+Все пять OAuth-настроек обязательны одновременно. Без них сохраняется прежний режим.
+Reverse proxy должен обслуживать HTTPS и проксировать `/mcp` и
+`/.well-known/oauth-protected-resource/mcp` (также корневой discovery endpoint).
+Не записывайте Authorization и тела introspection в журналы.
+
+В веб-версии ChatGPT: Plugins → Add custom MCP server → URL `https://mcp.example.com/mcp`
+→ OAuth → настройте клиентские данные провайдера → Create as a plugin → Install.
+Доступность зависит от аккаунта и настроек рабочего пространства.
+
+Документация: https://developers.openai.com/plugins/build/auth и
+https://developers.openai.com/api/docs/guides/custom-mcp-server .
+
+Провайдер и Gateway не входят в этот архив. Реальная сквозная авторизация требует
+настройки и проверки обоих сервисов. Не публикуйте сервер без авторизации.

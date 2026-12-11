@@ -12,7 +12,7 @@ from mcp.types import ToolAnnotations
 from pydantic import SecretStr
 from starlette.types import ASGIApp
 
-from piapav_mcp.auth import GATEWAY_KEY_STATE, MCPKeyMiddleware
+from piapav_mcp.auth import GATEWAY_KEY_STATE, MCPKeyMiddleware, OAuthMiddleware
 from piapav_mcp.config import Settings
 from piapav_mcp.gateway_client import GatewayClient
 from piapav_mcp.models import BranchName, ProjectId, ProjectName, RepositoryUrl
@@ -100,4 +100,7 @@ def create_server(
 def create_http_app(server: FastMCP, settings: Settings) -> ASGIApp:
     if settings.transport != "streamable-http":
         raise ValueError("HTTP application requires streamable-http settings")
-    return MCPKeyMiddleware(server.streamable_http_app(), settings.mcp_credentials)
+    app = server.streamable_http_app()
+    if settings.oauth_issuer:
+        return OAuthMiddleware(app, settings)
+    return MCPKeyMiddleware(app, settings.mcp_credentials)
