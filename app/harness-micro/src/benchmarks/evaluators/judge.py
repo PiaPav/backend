@@ -37,12 +37,15 @@ class FindingJudgement:
 async def evaluate_finding(
     *, finding_index: int, finding: Mapping[str, object], candidate_expected_cards: Sequence[Mapping[str, object]],
     relevant_evidence: Mapping[str, object], system_prompt: str, config: JudgeConfig, client: LLMJudgeClient,
+    matcher_diagnostics: Mapping[str, object] | None = None,
 ) -> FindingJudgement:
     """Evaluate one finding sequentially, passing only explicitly relevant material."""
     user_payload = {
         "finding": dict(finding), "candidate_expected_cards": [dict(card) for card in candidate_expected_cards],
         "relevant_evidence": dict(relevant_evidence),
     }
+    if matcher_diagnostics is not None:
+        user_payload["matcher_diagnostics"] = dict(matcher_diagnostics)
     messages = (
         {"role": "system", "content": system_prompt},
         {"role": "user", "content": json.dumps(user_payload, ensure_ascii=False, sort_keys=True)},

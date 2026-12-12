@@ -7,8 +7,9 @@ from types import SimpleNamespace
 import pytest
 
 from benchmarks.evaluators.judge import consensus
+from benchmarks.evaluators.matcher import DIAGNOSTIC_MATCHER_VERSION
 from benchmarks.project import Evidence, ExpectedFinding, ProjectOracle, RequiredData
-from benchmarks.reports.build_report import build_report, render_json
+from benchmarks.reports.build_report import _mvp_outcome, build_report, render_json
 from benchmarks.reports import build_report as build_report_module
 from benchmarks.run_result import build_run_result
 from benchmarks.saved_judging import ORACLE_KEYS, RUBRIC_KEYS, SCOPE_KEYS
@@ -73,9 +74,14 @@ def _artifact(template, slot, decisions, *, status="passed", location=2, counts=
                                   result=None, reason="fixture_evaluation_failed")
         decision = consensus(evaluations, run["judge_config"]["confidence_threshold"], len(counts))
         findings.append(dict(candidates[index], status="judged", evaluations=evaluations, consensus=asdict(decision),
-                             evidence=dict(source=dict(status="missing", reason="outside_effective_scope"),
-                                           graph=dict(status="missing", reason="not_replayed"),
-                                           metrics=dict(status="missing", reason="not_replayed"))))
+                              evidence=dict(source=dict(status="missing", reason="outside_effective_scope"),
+                                            graph=dict(status="missing", reason="not_replayed"),
+                                            metrics=dict(status="missing", reason="not_replayed"))))
+        if matcher_version == DIAGNOSTIC_MATCHER_VERSION:
+            findings[-1]["matcher_diagnostics"] = {
+                "suggested_issue_ids": candidates[index]["expected_issue_ids"],
+                "violation_codes": [], "global_violation_codes": [], "checks": [],
+            }
         reasons = (["unresolved_consensus"] if decision.requires_human_review else []) + (
             ["required_graph_missing"] if required_graph else [])
         if reasons:
@@ -337,6 +343,40 @@ def test_mvp_detection_missing_sidecar_and_technical_denominator(artifact):
                                   not_detected=3, detection_rate=0)
 
 
+def test_v5_mvp_outcome_uses_only_queued_finding_identity():
+    rows = [
+        {"verdict": "confirmed", "matched_issue_id": "ISSUE-001"},
+        {"verdict": "abstain", "matched_issue_id": None},
+    ]
+    queue = [{"finding_index": 1, "expected_issue_ids": ["ISSUE-001", "ISSUE-002"]}]
+    judged = rows, queue, DIAGNOSTIC_MATCHER_VERSION
+    assert _mvp_outcome("ISSUE-001", [], judged) == "detected"
+    assert _mvp_outcome("ISSUE-002", [], judged) == "unresolved"
+
+    rows[1]["matched_issue_id"] = "ISSUE-002"
+    assert _mvp_outcome("ISSUE-001", [], judged) == "detected"
+    assert _mvp_outcome("ISSUE-002", [], judged) == "unresolved"
+
+
+def test_v5_missing_sidecar_marks_every_oracle_issue_missing(artifact):
+    defect = _project("defect", ("high", "low"))
+    slots = [_slot(defect, "baseline", repeat) for repeat in (1, 2, 3)]
+    judged_run, sidecar, _ = artifact(
+        slots[0], [("ISSUE-001", 3)], matcher_version=DIAGNOSTIC_MATCHER_VERSION)
+    sidecar["findings"][0]["expected_issue_ids"] = ["ISSUE-001", "ISSUE-002"]
+    missing_run, _, _ = artifact(slots[1], [(None, 3)])
+    empty_run, _, _ = artifact(slots[2], [])
+
+    group = build_report(dict(schema_version=1, slots=slots), [defect],
+                         [judged_run, missing_run, empty_run], [sidecar])["configurations"]["baseline"]
+    issues = group["mvp_detection"]["projects"]["defect"]["issues"]
+    assert issues["ISSUE-001"]["missing_judge"] == 1
+    assert issues["ISSUE-002"]["missing_judge"] == 1
+    assert issues["ISSUE-001"]["not_detected"] == 1
+    assert issues["ISSUE-002"]["not_detected"] == 2
+    assert group["slots"][2]["quality_status"] == "assessed"
+
+
 def test_mvp_clean_project_reports_emission_and_adjudication_coverage(artifact):
     clean = _project("clean_project")
     slots = [_slot(clean, "baseline", repeat) for repeat in range(1, 4)]
@@ -385,7 +425,18 @@ def test_rejects_mixed_sidecar_modes_and_v1_live(artifact):
     live["schema_version"] = 2
     with pytest.raises(ValueError, match="mix judge modes"):
         build_report(dict(schema_version=1, slots=slots), [defect], [first_run, second_run],
-                     [fixture, live])
+                      [fixture, live])
+
+
+def test_rejects_mixed_diagnostic_v5_and_historical_sidecars(artifact):
+    defect = _project("defect", ("high",))
+    slots = [_slot(defect, "baseline", repeat) for repeat in (1, 2)]
+    old_run, old_judge, _ = artifact(slots[0], [("ISSUE-001", 3)], matcher_version=4)
+    new_run, new_judge, _ = artifact(
+        slots[1], [("ISSUE-001", 3)], matcher_version=DIAGNOSTIC_MATCHER_VERSION)
+    with pytest.raises(ValueError, match="diagnostic v5"):
+        build_report(dict(schema_version=1, slots=slots), [defect], [old_run, new_run],
+                     [old_judge, new_judge])
 
 
 def test_cli_baseline_filter_stdout_and_write_once(tmp_path, monkeypatch, capsys):

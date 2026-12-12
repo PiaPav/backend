@@ -9,7 +9,7 @@ import pytest
 
 from benchmarks.config import load_config
 from benchmarks.evaluators.judge_client import JudgeTechnicalResult
-from benchmarks.evaluators.matcher import MATCHER_VERSION
+from benchmarks.evaluators.matcher import DIAGNOSTIC_MATCHER_VERSION, MATCHER_VERSION
 from benchmarks.run_result import build_run_result
 from benchmarks.reports.build_report import build_report
 from benchmarks.saved_judging import (main, _source, judge_saved_run, judge_saved_run_live,
@@ -21,9 +21,11 @@ from benchmarks.reports import build_report as build_report_module
 class Scripted:
     def __init__(self, matched_id="ISSUE-001"):
         self.payloads = []
+        self.system_prompts = []
         self.matched_id = matched_id
 
     async def evaluate(self, messages):
+        self.system_prompts.append(messages[0]["content"])
         self.payloads.append(json.loads(messages[1]["content"]))
         return dict(matched_issue_id=self.matched_id, verdict="confirmed", category_score=2,
                     location_score=2, evidence_score=3, severity_score=2, recommendation_score=2,
@@ -142,6 +144,55 @@ def test_fixture_sidecar_is_write_once_and_preserves_run_bytes(inputs, tmp_path)
     with pytest.raises(FileExistsError):
         write_judge_evidence(run_path, evidence)
     assert run_path.read_bytes() == raw
+
+
+def test_v5_diagnostics_are_advisory_reproducible_and_all_cards_are_judged(inputs, tmp_path):
+    oracle, resolved, envelope, telemetry = inputs
+    invalid_issue = dict(
+        envelope.llm_analysis["issues"][0], location="missing/package_a/service.py")
+    envelope = replace(envelope, llm_analysis=dict(
+        envelope.llm_analysis,
+        issues=[invalid_issue, *envelope.llm_analysis["issues"][1:]],
+    ))
+    inputs = oracle, resolved, envelope, telemetry
+    run = build_run_result(*inputs)
+    original_violations = json.loads(json.dumps(run["deterministic_evaluation"]["violations"]))
+    path = tmp_path / "run.json"
+    raw = json.dumps(run).encode()
+    path.write_bytes(raw)
+    evaluator = Scripted()
+
+    sidecar = asyncio.run(judge_saved_run(
+        path, oracle.project_dir, effective=resolved, config=load_config().judge,
+        evaluator=evaluator, diagnostic_matcher=True,
+    ))
+
+    all_ids = [card.id for card in oracle.expected_findings]
+    assert sidecar["matcher_version"] == DIAGNOSTIC_MATCHER_VERSION
+    assert all(row["expected_issue_ids"] == all_ids for row in sidecar["findings"])
+    assert all([card["id"] for card in payload["candidate_expected_cards"]] == all_ids
+               for payload in evaluator.payloads)
+    assert all("matcher_diagnostics" in payload for payload in evaluator.payloads)
+    assert all("advisory routing signals only" in prompt for prompt in evaluator.system_prompts)
+    assert run["deterministic_evaluation"]["violations"] == original_violations
+    invalid = next(row for row in sidecar["findings"]
+                   if "invalid_location" in row["matcher_diagnostics"]["violation_codes"])
+    assert invalid["matcher_diagnostics"]["suggested_issue_ids"] == []
+    assert invalid["evidence"]["source"]["status"] == "missing"
+    assert path.read_bytes() == raw
+
+    slot = {key: run[key] for key in ("project_id", "project_version", "project_sha256",
+                                      "configuration_id", "configuration_sha256", "repeat")}
+    plan = {"schema_version": 1, "slots": [slot]}
+    report = build_report(plan, [oracle], [path], [sidecar])
+    assert report["configurations"][run["configuration_id"]]["adjudication"]["judge_artifacts"] == 1
+    assert report["configurations"][run["configuration_id"]]["mvp_detection"][
+        "projects"][oracle.project_id]["issues"]["ISSUE-001"]["detected"] == 1
+
+    damaged = json.loads(json.dumps(sidecar))
+    damaged["findings"][0]["matcher_diagnostics"]["violation_codes"].append("invalid_location")
+    with pytest.raises(ValueError, match="diagnostics"):
+        build_report(plan, [oracle], [path], [damaged])
 
 
 @pytest.mark.parametrize("field, message", [

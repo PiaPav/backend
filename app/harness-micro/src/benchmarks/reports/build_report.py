@@ -16,7 +16,8 @@ from statistics import median
 from benchmarks.evaluators.judge import consensus
 from benchmarks.evaluators.judge_client import is_valid_judge_result
 from benchmarks.evaluators.matcher import (LEGACY_MATCHER_VERSION, SUPPORTED_MATCHER_VERSIONS,
-                                           candidate_matches)
+                                             DIAGNOSTIC_MATCHER_VERSION,
+                                             candidate_matches, matcher_diagnostics)
 from benchmarks.config import load_config
 from benchmarks.experiment_plan import bind_runs, build_plan
 from benchmarks.evidence import load_evidence_bundle
@@ -194,11 +195,17 @@ def _evidence(value, scope: dict, location: str | None, replayed: dict | None = 
 
 
 def _judgments(artifact: dict, run: dict, candidates: list[list[str]],
-                  oracle: ProjectOracle, bundle=None, *, mode: str) -> tuple[list[dict], list[dict]]:
+                  oracle: ProjectOracle, bundle=None, *, mode: str) -> tuple[list[dict], list[dict], int]:
     matcher_version = artifact.get("matcher_version", LEGACY_MATCHER_VERSION)
     if type(matcher_version) is not int or matcher_version not in SUPPORTED_MATCHER_VERSIONS:
         raise ValueError("invalid judge matcher_version")
-    if matcher_version != LEGACY_MATCHER_VERSION:
+    diagnostics = None
+    if matcher_version == DIAGNOSTIC_MATCHER_VERSION:
+        analysis = LLMAnalysis.model_validate(run["llm_analysis"])
+        diagnostics = matcher_diagnostics(analysis, oracle, run["deterministic_evaluation"])
+        all_ids = [card.id for card in oracle.expected_findings]
+        candidates = [list(all_ids) for _ in analysis.issues]
+    elif matcher_version != LEGACY_MATCHER_VERSION:
         candidates = [row["expected_issue_ids"] for row in candidate_matches(
             LLMAnalysis.model_validate(run["llm_analysis"]), oracle, version=matcher_version)]
     scope = _scope(artifact, run)
@@ -217,6 +224,11 @@ def _judgments(artifact: dict, run: dict, candidates: list[list[str]],
             raise ValueError("invalid finding_index order")
         if item.get("expected_issue_ids") != ids or item.get("status") != "judged":
             raise ValueError("invalid judge finding status or candidates")
+        if diagnostics is not None:
+            if not _same(item.get("matcher_diagnostics"), diagnostics[index]):
+                raise ValueError("matcher diagnostics are not reproducible")
+        elif "matcher_diagnostics" in item:
+            raise ValueError("historical sidecar cannot contain matcher diagnostics")
         replayed = bundle.select_for_judging([cards[key] for key in ids]) if bundle is not None else None
         evidence = _evidence(item.get("evidence"), scope,
                              run["llm_analysis"]["issues"][index]["location"], replayed)
@@ -246,14 +258,16 @@ def _judgments(artifact: dict, run: dict, candidates: list[list[str]],
         decision = consensus(evaluations, settings["confidence_threshold"], repeats)
         if not _same(item.get("consensus"), asdict(decision)):
             raise ValueError("saved consensus does not match evaluations")
-        reasons = review_reasons(decision, [cards[key] for key in ids], evidence)
+        reasons = ((["unresolved_consensus"] if decision.requires_human_review else [])
+                   if diagnostics is not None
+                   else review_reasons(decision, [cards[key] for key in ids], evidence))
         if reasons:
             queue.append(dict(finding_index=index, expected_issue_ids=ids, reasons=reasons))
         rows.append(dict(asdict(decision), unsupported_proxy=(decision.verdict == "unsupported"
                                                               or 2 * sum(votes) > len(votes))))
     if not _same(artifact.get("reviewer_queue"), queue):
         raise ValueError("reviewer_queue does not match derived review reasons")
-    return rows, queue
+    return rows, queue, matcher_version
 
 
 def _ratio(numerator: int | float, denominator: int):
@@ -275,11 +289,20 @@ def _finish_mvp(row: dict) -> None:
 def _mvp_outcome(issue_id: str, candidates: list[list[str]], judged_run) -> str:
     if judged_run is None:
         return "missing_judge" if any(issue_id in ids for ids in candidates) else "not_detected"
-    rows, queue = judged_run
+    rows, queue, matcher_version = judged_run
     queued = {item["finding_index"] for item in queue}
     if any(index not in queued and row["verdict"] in ("confirmed", "partial")
            and row["matched_issue_id"] == issue_id for index, row in enumerate(rows)):
         return "detected"
+    if matcher_version == DIAGNOSTIC_MATCHER_VERSION:
+        for item in queue:
+            row = rows[item["finding_index"]]
+            matched = row["matched_issue_id"]
+            if matched is not None and matched == issue_id:
+                return "unresolved"
+            if matched is None and issue_id in item["expected_issue_ids"]:
+                return "unresolved"
+        return "not_detected"
     if any(issue_id in item["expected_issue_ids"] for item in queue):
         return "unresolved"
     return "not_detected"
@@ -400,6 +423,7 @@ def build_report(
     used_manifests = set()
     judged = {}
     report_mode = None
+    matcher_family = None
     live_snapshot = None
     for source in judges:
         judge = _judge_version(source if isinstance(source, dict) else _decode(Path(source).read_bytes()))
@@ -415,6 +439,11 @@ def build_report(
         if report_mode is not None and report_mode != mode:
             raise ValueError("cannot mix judge modes in one report")
         report_mode = mode
+        version = judge.get("matcher_version", LEGACY_MATCHER_VERSION)
+        family = "diagnostic-v5" if version == DIAGNOSTIC_MATCHER_VERSION else "historical"
+        if matcher_family is not None and matcher_family != family:
+            raise ValueError("cannot mix diagnostic v5 and historical scorer sidecars")
+        matcher_family = family
         if mode == "live":
             snapshot_value = _object(judge.get("judge_config"), "judge_config")
             if not _same(snapshot_value, bound[key]["judge_config"]):
@@ -477,9 +506,13 @@ def build_report(
                 if status == "passed":
                     judge_artifacts += identity in judged
                     judged_run = judged.get(identity)
-                    rows, queue = judged_run if judged_run is not None else ([], [])
+                    rows, queue = judged_run[:2] if judged_run is not None else ([], [])
                     state = "missing_judge" if identity not in judged else "incomplete_judge"
-                    assessed = not queue and (identity in judged or not candidates[key])
+                    diagnostic_report = matcher_family == "diagnostic-v5"
+                    has_findings = bool(run["llm_analysis"]["issues"])
+                    assessed = not queue and (identity in judged or not has_findings
+                                              if diagnostic_report else
+                                              identity in judged or not candidates[key])
                     if assessed:
                         observation = (oracles[key[0]][1], rows, key[0] == "clean_project")
                         cohort.append(observation)
@@ -501,7 +534,11 @@ def build_report(
                             index not in queued and row["verdict"] == "unsupported"
                             for index, row in enumerate(rows))
                     for issue, issue_row in mvp_projects[key[0]]["issues"].items():
-                        outcome = _mvp_outcome(issue, candidates[key], judged_run)
+                        outcome_candidates = candidates[key]
+                        if diagnostic_report and has_findings:
+                            all_ids = list(oracles[key[0]][1])
+                            outcome_candidates = [all_ids for _ in run["llm_analysis"]["issues"]]
+                        outcome = _mvp_outcome(issue, outcome_candidates, judged_run)
                         for aggregate in (issue_row, mvp_projects[key[0]]["summary"], mvp_summary):
                             aggregate["eligible"] += 1
                             aggregate[outcome] += 1

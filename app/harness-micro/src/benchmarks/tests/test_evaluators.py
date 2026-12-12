@@ -219,7 +219,7 @@ def test_dependency_cycle_note_fixtures_replay_v1_v2_v3() -> None:
 
 
 def test_matcher_v4_versions_and_fresh_run_excerpt() -> None:
-    assert SUPPORTED_MATCHER_VERSIONS == (1, 2, 3, 4)
+    assert SUPPORTED_MATCHER_VERSIONS == (1, 2, 3, 4, 5)
     oracle = load_project(PROJECT)
     issue = _issue(
         title="Циклическая зависимость между пакетами package_a и package_b",

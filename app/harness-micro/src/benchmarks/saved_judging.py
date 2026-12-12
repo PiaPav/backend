@@ -20,7 +20,8 @@ from urllib.parse import urlsplit
 from benchmarks.config import JudgeConfig, load_config
 from benchmarks.evaluators import judge
 from benchmarks.evaluators.judge_client import LLMJudgeClient, is_valid_judge_result
-from benchmarks.evaluators.matcher import LEGACY_MATCHER_VERSION, MATCHER_VERSION, candidate_matches
+from benchmarks.evaluators.matcher import (DIAGNOSTIC_MATCHER_VERSION, LEGACY_MATCHER_VERSION,
+                                             MATCHER_VERSION, candidate_matches, matcher_diagnostics)
 from benchmarks.evidence import load_evidence_bundle
 from benchmarks.project import _project_file, _reject_link_like, load_project
 from benchmarks.runners.run_configuration import (ResolvedRunConfiguration, resolve_run_configuration,
@@ -32,6 +33,17 @@ _SOURCE_TOOLS = {"GET-CONTENT", "GET-CODE-RANGE"}
 _SOURCE_BYTES = 65536
 _SNIPPET_LINES = 16
 _SNIPPET_CHARS = 2048
+_DIAGNOSTIC_PROMPT_SUFFIX = """
+
+# Matcher diagnostics mode v5
+
+`matcher_diagnostics` are advisory routing signals only. They are not evidence and
+their suggested IDs are not an allow-list. Consider every supplied oracle card.
+Match the semantic defect and mechanism before wording or path formatting; score
+category, location, evidence, severity, and recommendation independently. A bad or
+missing location does not by itself negate a semantically resolved verdict. When
+the supplied facts are insufficient, `abstain` remains appropriate.
+"""
 
 
 class FixtureEvaluator(Protocol):
@@ -75,6 +87,8 @@ class _PreparedReplay:
     safe_judge_config: dict
     scope: dict
     evidence: list[dict]
+    diagnostics: list[dict] | None
+    matcher_version: int
 
 
 def review_reasons(decision, cards, evidence):
@@ -215,7 +229,8 @@ def _valid_live_config(config: JudgeConfig) -> bool:
 
 
 def _preflight(run_path: Path, project_dir: Path, *, effective: ResolvedRunConfiguration,
-               config: JudgeConfig, manifest_path: Path | None, require_manifest: bool) -> _PreparedReplay:
+               config: JudgeConfig, manifest_path: Path | None, require_manifest: bool,
+               diagnostic_matcher: bool = False) -> _PreparedReplay:
     if require_manifest and manifest_path is None:
         raise ValueError("live judging requires a bound evidence manifest")
     raw = Path(run_path).read_bytes()
@@ -254,7 +269,13 @@ def _preflight(run_path: Path, project_dir: Path, *, effective: ResolvedRunConfi
     scope = {key: run[key] for key in SCOPE_KEYS}
     scope.update(graph_profile_id=effective.graph_profile_id, metrics_profile_id=effective.metrics_profile_id,
                  tools=list(effective.tools), source_access_configured=source_allowed)
-    candidates = candidate_matches(analysis, oracle, version=MATCHER_VERSION)
+    all_ids = [card.id for card in oracle.expected_findings]
+    candidates = ([{"finding_index": index, "expected_issue_ids": list(all_ids)}
+                   for index in range(len(analysis.issues))] if diagnostic_matcher else
+                  candidate_matches(analysis, oracle, version=MATCHER_VERSION))
+    diagnostics = None
+    if diagnostic_matcher:
+        diagnostics = matcher_diagnostics(analysis, oracle, evaluation)
     cards = {card.id: card for card in oracle.expected_findings}
     prepared_evidence = []
     for issue, candidate in zip(analysis.issues, candidates):
@@ -266,7 +287,9 @@ def _preflight(run_path: Path, project_dir: Path, *, effective: ResolvedRunConfi
                      "metrics": {"status": "missing", "reason": "not_replayed"}})
         prepared_evidence.append({"source": source, **replayed})
     return _PreparedReplay(raw, run, oracle, bundle, analysis, candidates,
-                           rubric.decode("utf-8"), settings, safe, scope, prepared_evidence)
+                            rubric.decode("utf-8") + (_DIAGNOSTIC_PROMPT_SUFFIX if diagnostic_matcher else ""),
+                            settings, safe, scope, prepared_evidence, diagnostics,
+                            DIAGNOSTIC_MATCHER_VERSION if diagnostic_matcher else MATCHER_VERSION)
 
 
 async def _replay(prepared: _PreparedReplay, *, config: JudgeConfig, mode: str,
@@ -284,15 +307,20 @@ async def _replay(prepared: _PreparedReplay, *, config: JudgeConfig, mode: str,
         judgement = await judge.evaluate_finding(
             finding_index=index, finding=issue.model_dump(mode="json"),
             candidate_expected_cards=[asdict(card) for card in selected], relevant_evidence=evidence,
-            system_prompt=prepared.prompt, config=config, client=cast(LLMJudgeClient, adapter))
+            system_prompt=prepared.prompt, config=config, client=cast(LLMJudgeClient, adapter),
+            matcher_diagnostics=(prepared.diagnostics[index] if prepared.diagnostics is not None else None))
         row = dict(finding_index=index, expected_issue_ids=ids, status="judged",
                    evaluations=list(judgement.envelopes), consensus=asdict(judgement.consensus),
                    evidence={**evidence, "source": {key: value for key, value in source.items() if key != "text"}})
-        reasons = review_reasons(judgement.consensus, selected, evidence)
+        if prepared.diagnostics is not None:
+            row["matcher_diagnostics"] = prepared.diagnostics[index]
+        reasons = ((["unresolved_consensus"] if judgement.consensus.requires_human_review else [])
+                   if prepared.diagnostics is not None
+                   else review_reasons(judgement.consensus, selected, evidence))
         if reasons:
             queue.append(dict(finding_index=index, expected_issue_ids=ids, reasons=reasons))
         findings.append(row)
-    result = dict(schema_version=2 if bundle is not None else 1, matcher_version=MATCHER_VERSION,
+    result = dict(schema_version=2 if bundle is not None else 1, matcher_version=prepared.matcher_version,
                   run_id=run["run_id"], run_sha256=_sha(prepared.raw), mode=mode,
                   oracle={key: run[key] for key in ORACLE_KEYS}, rubric=prepared.settings,
                   effective_scope=prepared.scope,
@@ -315,6 +343,7 @@ async def _replay(prepared: _PreparedReplay, *, config: JudgeConfig, mode: str,
 async def judge_saved_run(
     run_path: Path, project_dir: Path, *, effective: ResolvedRunConfiguration,
     config: JudgeConfig, evaluator: FixtureEvaluator, manifest_path: Path | None = None,
+    diagnostic_matcher: bool = False,
 ) -> dict:
     """Build judge_evidence without writes. The evaluator is trusted local fixture code.
 
@@ -324,7 +353,8 @@ async def judge_saved_run(
     if evaluator is None or isinstance(evaluator, LLMJudgeClient) or not callable(getattr(evaluator, "evaluate", None)):
         raise TypeError("an explicit offline fixture evaluator is required")
     prepared = _preflight(run_path, project_dir, effective=effective, config=config,
-                          manifest_path=manifest_path, require_manifest=False)
+                           manifest_path=manifest_path, require_manifest=False,
+                           diagnostic_matcher=diagnostic_matcher)
     return await _replay(prepared, config=config, mode="fixture", evaluator=evaluator)
 
 
@@ -332,6 +362,7 @@ async def judge_saved_run_live(
     run_path: Path, project_dir: Path, *, effective: ResolvedRunConfiguration,
     config: JudgeConfig, manifest_path: Path, output_path: Path,
     client_factory: Callable[[JudgeConfig], object] = LLMJudgeClient,
+    diagnostic_matcher: bool = False,
 ) -> dict:
     """Preflight everything, run the live judge lifecycle, and publish one v2 sidecar."""
     target = Path(output_path)
@@ -342,7 +373,8 @@ async def judge_saved_run_live(
     if not _valid_live_config(config):
         raise ValueError("live judging is not enabled with a valid endpoint")
     prepared = _preflight(run_path, project_dir, effective=effective, config=config,
-                          manifest_path=manifest_path, require_manifest=True)
+                           manifest_path=manifest_path, require_manifest=True,
+                           diagnostic_matcher=diagnostic_matcher)
     if prepared.analysis.issues:
         client = client_factory(config)
         async with client:  # type: ignore[attr-defined]
@@ -375,6 +407,8 @@ def _parser() -> argparse.ArgumentParser:
     commands = parser.add_subparsers(dest="command", required=True)
     run = commands.add_parser("judge")
     run.add_argument("--live", action="store_true", help="explicitly permit judge network calls")
+    run.add_argument("--diagnostic-matcher", action="store_true",
+                     help="use advisory matcher diagnostics mode v5")
     run.add_argument("--config-dir", type=Path, required=True)
     run.add_argument("--run", type=Path, required=True)
     run.add_argument("--project-dir", type=Path, required=True)
@@ -393,7 +427,8 @@ def main(argv: Sequence[str] | None = None) -> int:
         effective = resolve_run_configuration(benchmark_config, raw_run["configuration_id"])
         asyncio.run(judge_saved_run_live(
             args.run, args.project_dir, effective=effective, config=benchmark_config.judge,
-            manifest_path=args.manifest, output_path=args.output))
+            manifest_path=args.manifest, output_path=args.output,
+            diagnostic_matcher=args.diagnostic_matcher))
     except Exception:
         sys.stderr.write(_CLI_ERROR)
         return 2

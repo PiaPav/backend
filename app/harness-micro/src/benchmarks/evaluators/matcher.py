@@ -1,6 +1,7 @@
 """Conservative candidate generation without verdict assignment."""
 
 import re
+from collections.abc import Mapping
 
 from response_models.models import LLMAnalysis
 
@@ -13,9 +14,28 @@ LEGACY_MATCHER_VERSION = MATCHER_V1_VERSION
 FALLBACK_MATCHER_VERSION = MATCHER_V2_VERSION
 MATCHER_V3_VERSION = 3
 MATCHER_VERSION = 4
+DIAGNOSTIC_MATCHER_VERSION = 5
 SUPPORTED_MATCHER_VERSIONS = (
     LEGACY_MATCHER_VERSION, FALLBACK_MATCHER_VERSION, MATCHER_V3_VERSION, MATCHER_VERSION,
+    DIAGNOSTIC_MATCHER_VERSION,
 )
+
+
+def matcher_diagnostics(analysis: LLMAnalysis, oracle: ProjectOracle,
+                        evaluation: Mapping[str, object]) -> list[dict[str, object]]:
+    """Build v5 advisory diagnostics using the fixed historical v4 matcher."""
+    suggestions = candidate_matches(analysis, oracle, version=MATCHER_VERSION)
+    violations = evaluation["violations"]
+    global_codes = [row["code"] for row in violations if row["finding_index"] is None]
+    checks = [{"name": row["name"], "passed": row["passed"]}
+              for row in evaluation["checks"]]
+    return [
+        {"suggested_issue_ids": row["expected_issue_ids"],
+         "violation_codes": [violation["code"] for violation in violations
+                             if violation["finding_index"] == index],
+         "global_violation_codes": global_codes, "checks": checks}
+        for index, row in enumerate(suggestions)
+    ]
 
 
 def _mentions_reference(text: str, reference: str) -> bool:
@@ -170,7 +190,7 @@ def _v4_import_cycle(issue, expected) -> bool:
 
 def candidate_matches(analysis: LLMAnalysis, oracle: ProjectOracle, *,
                       version: int = MATCHER_VERSION) -> list[dict[str, object]]:
-    if version not in SUPPORTED_MATCHER_VERSIONS:
+    if version not in SUPPORTED_MATCHER_VERSIONS or version == DIAGNOSTIC_MATCHER_VERSION:
         raise ValueError("unsupported matcher version")
     result: list[dict[str, object]] = []
     for index, issue in enumerate(analysis.issues):
