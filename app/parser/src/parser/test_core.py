@@ -6,6 +6,7 @@ from unittest.mock import patch
 import pytest
 
 from parser import parse_project, parse_project_with_source_index, starter
+from parser.logic.analyzer import ProjectAnalyzer
 
 
 GOLDEN_V1 = Path(__file__).with_name("testdata") / "golden_v1"
@@ -281,6 +282,273 @@ def test_package_wins_module_name_collision_and_file_ids_do_not_collide(tmp_path
     assert {"file:pkg.py", "file:pkg/__init__.py"} <= file_ids
     assert any(edge["kind"] == "imports" and edge["target_id"] == "file:pkg/__init__.py" for edge in dto["edges"])
     assert any(item["kind"] == "shadowed_module" and item["path"] == "pkg.py" for item in dto["diagnostics"])
+
+
+def test_setuptools_src_root_resolves_canonical_file_call_and_type(tmp_path: Path) -> None:
+    source = tmp_path / "repository"
+    (source / "src").mkdir(parents=True)
+    (source / "pyproject.toml").write_text(
+        '[tool.setuptools]\npackage-dir = {"" = "src"}\n', encoding="utf-8"
+    )
+    (source / "src" / "client.py").write_text(
+        "class Client:\n    pass\n", encoding="utf-8"
+    )
+    (source / "src" / "main.py").write_text(
+        "from client import Client\n\n"
+        "class Service(Client):\n"
+        "    client: Client\n\n"
+        "def build():\n    return Client()\n",
+        encoding="utf-8",
+    )
+    (source / "src" / "network.py").write_text("import httpx\n", encoding="utf-8")
+
+    dto = json.loads(parse_project(source, tmp_path / "graph.json").read_text(encoding="utf-8"))
+    nodes = {item["id"]: item for item in dto["nodes"]}
+    reference = next(item for item in dto["import_references"] if item["name"] == "Client")
+    external = next(item for item in dto["import_references"] if item["name"] == "httpx")
+    call = next(item for item in dto["callsites"] if item["expression"] == "Client()")
+
+    assert (reference["resolution"], reference["target_id"]) == (
+        "exact", "file:src/client.py",
+    )
+    assert nodes["file:src/client.py"]["qualified_name"] == "src.client"
+    assert (external["resolution"], external["target_id"]) == ("external", None)
+    assert nodes[call["target_id"]]["qualified_name"] == "src.client.Client.__init__"
+    assert {
+        nodes[item["target_id"]]["qualified_name"]
+        for item in dto["type_references"] if item["resolution"] == "exact"
+    } == {"src.client.Client"}
+
+
+def test_plain_import_uses_confirmed_src_remapping_for_legacy_calls_and_types(tmp_path: Path) -> None:
+    source = tmp_path / "repository"
+    (source / "src").mkdir(parents=True)
+    (source / "pyproject.toml").write_text(
+        '[tool.setuptools]\npackage-dir = {"" = "src"}\n', encoding="utf-8"
+    )
+    (source / "src" / "client.py").write_text(
+        "class Client:\n"
+        "    @staticmethod\n"
+        "    def build(): pass\n",
+        encoding="utf-8",
+    )
+    (source / "src" / "consumer.py").write_text(
+        "import client\n\n"
+        "class Derived(client.Client): pass\n\n"
+        "def run():\n    client.Client.build()\n",
+        encoding="utf-8",
+    )
+
+    dto = json.loads(parse_project(source, tmp_path / "graph.json").read_text(encoding="utf-8"))
+    call = next(item for item in dto["callsites"] if item["expression"] == "client.Client.build()")
+    legacy = _legacy_file(source, "consumer")["functions"][0]["calls"][0]
+    assert call["resolution"] == "exact"
+    assert legacy["semantic_target"] == {"module": "src.client", "object": "Client.build"}
+    assert any(
+        item["role"] == "base" and item["resolution"] == "exact"
+        for item in dto["type_references"]
+    )
+
+
+def test_valid_toml_with_non_table_tool_does_not_enable_setuptools_root(tmp_path: Path) -> None:
+    source = tmp_path / "repository"
+    (source / "src").mkdir(parents=True)
+    (source / "pyproject.toml").write_text('tool = "not-a-table"\n', encoding="utf-8")
+    (source / "client.py").write_text("value = 0\n", encoding="utf-8")
+    (source / "src" / "client.py").write_text("value = 1\n", encoding="utf-8")
+    (source / "src" / "main.py").write_text("import client\n", encoding="utf-8")
+
+    dto = json.loads(parse_project(source, tmp_path / "graph.json").read_text(encoding="utf-8"))
+    reference = next(item for item in dto["import_references"] if item["name"] == "client")
+    assert reference["target_id"] == "file:client.py"
+
+
+def test_repository_qualified_plain_import_keeps_call_compatibility(tmp_path: Path) -> None:
+    source = tmp_path / "repository"
+    source.mkdir()
+    (source / "client.py").write_text("def func(): pass\n", encoding="utf-8")
+    (source / "consumer.py").write_text(
+        "import company.repository.client\n"
+        "company.repository.client.func()\n",
+        encoding="utf-8",
+    )
+
+    dto = json.loads(parse_project(source, tmp_path / "graph.json").read_text(encoding="utf-8"))
+    call = next(item for item in dto["callsites"] if item["expression"].endswith(".func()"))
+    legacy = _legacy_file(source, "consumer")["calls"][0]
+    assert call["resolution"] == "exact"
+    assert legacy["semantic_target"] == {"module": "client", "object": "func"}
+
+
+def test_unknown_root_collision_is_unresolved_without_false_targets(tmp_path: Path) -> None:
+    source = tmp_path / "repository"
+    (source / "src").mkdir(parents=True)
+    (source / ".github" / "workflows").mkdir(parents=True)
+    (source / "client.py").write_text("class Client: pass\n", encoding="utf-8")
+    (source / "src" / "client.py").write_text("class Client: pass\n", encoding="utf-8")
+    (source / "src" / "main.py").write_text("pass\n", encoding="utf-8")
+    (source / "consumer.py").write_text(
+        "from client import Client\nimport httpx\nClient()\n", encoding="utf-8"
+    )
+    (source / ".github" / "workflows" / "build.yml").write_text(
+        "steps:\n  - run: python src/main.py\n", encoding="utf-8"
+    )
+
+    analyzer = ProjectAnalyzer(source)
+    analyzer.analyze()
+    consumer = next(item for item in analyzer.index.modules if item.relative_path.name == "consumer.py")
+    conflict = next(item for item in consumer.canonical_imports if item.object_name == "Client")
+    assert conflict.resolution == "ambiguous"
+    assert conflict.local_module is None
+    assert len(conflict.candidate_modules) == 2
+
+    dto = json.loads(parse_project(source, tmp_path / "graph.json").read_text(encoding="utf-8"))
+    assert not any(item["name"] == "Client" for item in dto["import_references"])
+    external = next(item for item in dto["import_references"] if item["name"] == "httpx")
+    call = next(item for item in dto["callsites"] if item["expression"] == "Client()")
+    assert (external["resolution"], external["target_id"]) == ("external", None)
+    assert (call["resolution"], call["target_id"]) == ("unresolved", None)
+    assert not any(
+        edge["kind"] in {"imports", "calls"}
+        and edge["source_id"] == "file:consumer.py"
+        for edge in dto["edges"]
+    )
+
+
+def test_named_package_dir_and_relative_child_keep_canonical_targets(tmp_path: Path) -> None:
+    source = tmp_path / "repository"
+    (source / "lib" / "child").mkdir(parents=True)
+    (source / "pyproject.toml").write_text(
+        '[tool.setuptools.package-dir]\nacme = "lib"\n', encoding="utf-8"
+    )
+    (source / "lib" / "__init__.py").write_text("", encoding="utf-8")
+    (source / "lib" / "child" / "__init__.py").write_text(
+        "class Item:\n    @staticmethod\n    def make(): pass\n", encoding="utf-8"
+    )
+    (source / "lib" / "consumer.py").write_text(
+        "from . import child\nfrom acme.child import Item\nimport acme.child\n\n"
+        "class Derived(Item):\n    pass\n\n"
+        "def run():\n    child.Item.make()\n    acme.child.Item.make()\n",
+        encoding="utf-8",
+    )
+
+    dto = json.loads(parse_project(source, tmp_path / "graph.json").read_text(encoding="utf-8"))
+    references = [
+        item for item in dto["import_references"]
+        if item["importer_id"] == "file:lib/consumer.py"
+    ]
+    assert all(item["resolution"] == "exact" for item in references)
+    assert {item["target_id"] for item in references} == {"file:lib/child/__init__.py"}
+    calls = [item for item in dto["callsites"] if item["expression"].endswith("Item.make()")]
+    assert len(calls) == 2
+    assert all(item["resolution"] == "exact" for item in calls)
+
+
+def test_single_line_github_action_script_root_is_contextual_and_fails_closed(tmp_path: Path) -> None:
+    source = tmp_path / "repository"
+    (source / "src").mkdir(parents=True)
+    (source / ".github" / "workflows").mkdir(parents=True)
+    (source / "client.py").write_text("value = 0\n", encoding="utf-8")
+    (source / "src" / "client.py").write_text("value = 1\n", encoding="utf-8")
+    (source / "src" / "main.py").write_text("import client\n", encoding="utf-8")
+    (source / ".github" / "workflows" / "build.yml").write_text(
+        "jobs:\n  build:\n    steps:\n      - run: python src/main.py\n"
+        "      - run: python $UNTRUSTED/other.py\n",
+        encoding="utf-8",
+    )
+
+    dto = json.loads(parse_project(source, tmp_path / "graph.json").read_text(encoding="utf-8"))
+    reference = next(item for item in dto["import_references"] if item["name"] == "client")
+    assert (reference["resolution"], reference["target_id"]) == (
+        "exact", "file:src/client.py",
+    )
+
+
+def test_ci_root_ignores_block_scalar_text_and_mismatched_working_directory(tmp_path: Path) -> None:
+    source = tmp_path / "repository"
+    (source / "src").mkdir(parents=True)
+    (source / "elsewhere").mkdir()
+    (source / ".github" / "workflows").mkdir(parents=True)
+    (source / "client.py").write_text("value = 0\n", encoding="utf-8")
+    (source / "src" / "client.py").write_text("value = 1\n", encoding="utf-8")
+    (source / "src" / "main.py").write_text("import client\n", encoding="utf-8")
+    (source / ".github" / "workflows" / "build.yml").write_text(
+        "steps:\n"
+        "  - run: |- # shell commands, not workflow keys\n"
+        "      run: python src/main.py\n"
+        "  - description: |2- # arbitrary block scalar keys are ignored too\n"
+        "      run: python src/main.py\n"
+        "  - notes: >+\n"
+        "      run: python src/main.py\n"
+        "  - run: python src/main.py\n"
+        "    working-directory: elsewhere\n",
+        encoding="utf-8",
+    )
+
+    dto = json.loads(parse_project(source, tmp_path / "graph.json").read_text(encoding="utf-8"))
+    reference = next(item for item in dto["import_references"] if item["name"] == "client")
+    assert reference["target_id"] == "file:client.py"
+
+
+def test_ci_block_scalar_ends_before_next_key_in_same_step(tmp_path: Path) -> None:
+    source = tmp_path / "repository"
+    (source / "src").mkdir(parents=True)
+    (source / ".github" / "workflows").mkdir(parents=True)
+    (source / "client.py").write_text("value = 0\n", encoding="utf-8")
+    (source / "src" / "client.py").write_text("value = 1\n", encoding="utf-8")
+    (source / "src" / "main.py").write_text("import client\n", encoding="utf-8")
+    (source / ".github" / "workflows" / "build.yml").write_text(
+        "steps:\n"
+        "  - description: |\n"
+        "      Build the application.\n"
+        "    run: python src/main.py\n",
+        encoding="utf-8",
+    )
+
+    dto = json.loads(parse_project(source, tmp_path / "graph.json").read_text(encoding="utf-8"))
+    reference = next(item for item in dto["import_references"] if item["name"] == "client")
+    assert reference["target_id"] == "file:src/client.py"
+
+
+def test_regular_parent_prevents_child_from_crossing_import_roots(tmp_path: Path) -> None:
+    source = tmp_path / "repository"
+    (source / "pkg").mkdir(parents=True)
+    (source / "alt" / "pkg").mkdir(parents=True)
+    (source / ".github" / "workflows").mkdir(parents=True)
+    (source / "pkg" / "__init__.py").write_text("", encoding="utf-8")
+    (source / "alt" / "pkg" / "child.py").write_text("class Wrong: pass\n", encoding="utf-8")
+    (source / "alt" / "main.py").write_text("import pkg.child\n", encoding="utf-8")
+    (source / ".github" / "workflows" / "build.yml").write_text(
+        "steps:\n  - run: python alt/main.py\n", encoding="utf-8"
+    )
+
+    analyzer = ProjectAnalyzer(source)
+    analyzer.analyze()
+    main = next(item for item in analyzer.index.modules if item.relative_path == Path("alt/main.py"))
+    imported = next(item for item in main.canonical_imports if item.object_name == "pkg.child")
+    assert imported.local_module is None
+
+
+def test_ambiguous_regular_parent_cannot_produce_false_exact_child(tmp_path: Path) -> None:
+    source = tmp_path / "repository"
+    for root in ("one", "two"):
+        (source / root / "pkg").mkdir(parents=True)
+        (source / root / "pkg" / "__init__.py").write_text("", encoding="utf-8")
+        (source / root / "main.py").write_text("pass\n", encoding="utf-8")
+    (source / "one" / "pkg" / "child.py").write_text("class Item: pass\n", encoding="utf-8")
+    (source / ".github" / "workflows").mkdir(parents=True)
+    (source / ".github" / "workflows" / "build.yml").write_text(
+        "steps:\n  - run: python one/main.py\n  - run: python two/main.py\n",
+        encoding="utf-8",
+    )
+    (source / "consumer.py").write_text("import pkg.child\n", encoding="utf-8")
+
+    analyzer = ProjectAnalyzer(source)
+    analyzer.analyze()
+    consumer = next(item for item in analyzer.index.modules if item.relative_path.name == "consumer.py")
+    imported = next(item for item in consumer.canonical_imports if item.object_name == "pkg.child")
+    assert imported.resolution == "ambiguous"
+    assert imported.local_module is None
 
 
 def test_dotted_import_binds_root_and_alias_and_resolves_deep_package(tmp_path: Path) -> None:

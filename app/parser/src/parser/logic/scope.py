@@ -45,7 +45,10 @@ class Scope:
             def same(left: Any, right: Any) -> bool:
                 if attribute != "canonical_imports":
                     return left == right
-                fields = ("module", "object_name", "asname", "local_module", "level")
+                fields = (
+                    "module", "object_name", "asname", "imported_path", "local_module",
+                    "resolution_kind", "candidate_modules", "level",
+                )
                 return all(getattr(left, field, None) == getattr(right, field, None) for field in fields)
             common = {
                 key: value

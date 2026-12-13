@@ -168,6 +168,17 @@ def build_graph_v1(index: ProjectIndex) -> dict[str, Any]:
         for imported in module.canonical_imports:
             target = effective_files.get(imported.local_module or "")
             resolution = "exact" if target is not None else imported.resolution
+            candidate_ids: list[str] = []
+            if resolution == "ambiguous":
+                # Import conflicts are retained by the internal model, but the
+                # public Graph DTO cannot express an ambiguous absolute import.
+                # Omitting it is safer than publishing a false unresolved
+                # relative reference (or choosing one of its candidates).
+                if imported.level == 0:
+                    continue
+                # Relative unresolved references are part of the DTO contract,
+                # but it has no representation for their internal candidates.
+                resolution = "unresolved"
             reference_id = (
                 f"import:{path}:{imported.statement_line or imported.line or 1}:"
                 f"{imported.statement_column or 0}:{imported.line or 1}:"
@@ -179,7 +190,9 @@ def build_graph_v1(index: ProjectIndex) -> dict[str, Any]:
                 "module": imported.module, "name": imported.object_name,
                 "alias": imported.asname, "level": imported.level,
                 "location": _location(module, imported.line, imported.column),
-                "resolution": resolution, "target_id": target, "candidate_ids": [],
+                "resolution": resolution,
+                "target_id": target if resolution == "exact" else None,
+                "candidate_ids": candidate_ids,
             })
             if resolution == "exact":
                 edges.append({"id": f"imports:{reference_id}", "kind": "imports",

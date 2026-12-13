@@ -164,7 +164,10 @@ class ImportInfo:
     module: str
     object_name: str
     asname: str | None = None
+    imported_path: str | None = None
     local_module: str | None = None
+    resolution_kind: str | None = None
+    candidate_modules: tuple[str, ...] = ()
     from_lib: bool = True
     level: int = 0
     file: Path | None = None
@@ -188,6 +191,8 @@ class ImportInfo:
     def resolution(self) -> str:
         if self.local_module is not None:
             return "exact"
+        if self.resolution_kind == "conflict":
+            return "ambiguous"
         return "unresolved" if self.level else "external"
 
 

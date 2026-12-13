@@ -4,7 +4,10 @@ from __future__ import annotations
 
 import ast
 import codecs
+from dataclasses import dataclass
 from pathlib import Path
+import re
+import tomllib
 
 from .errors import ProjectNotFoundError, SourceReadError, SourceSyntaxError
 from .models import ModuleInfo
@@ -25,6 +28,21 @@ IGNORED_DIRECTORIES = {
 }
 
 
+@dataclass(frozen=True, slots=True)
+class ModuleResolution:
+    status: str
+    module: str | None = None
+    candidates: tuple[str, ...] = ()
+
+
+@dataclass(frozen=True, slots=True)
+class _ImportRoot:
+    path: Path
+    prefix: str = ""
+    preferred: bool = False
+    contextual: bool = False
+
+
 class ProjectIndex:
     def __init__(self, root: str | Path) -> None:
         self.root = Path(root).expanduser().resolve()
@@ -34,6 +52,9 @@ class ProjectIndex:
         self.by_module: dict[str, ModuleInfo] = {}
         self.by_module_candidates: dict[str, tuple[ModuleInfo, ...]] = {}
         self.shadowed_modules: list[tuple[str, ModuleInfo, ModuleInfo]] = []
+        self.import_candidates: dict[str, tuple[ModuleInfo, ...]] = {}
+        self._candidate_roots: dict[tuple[str, int], _ImportRoot] = {}
+        self.import_roots: tuple[_ImportRoot, ...] = ()
 
     @staticmethod
     def _sort_key(path: Path) -> tuple[object, ...]:
@@ -73,7 +94,142 @@ class ProjectIndex:
             for name, items in sorted(self.by_module_candidates.items())
             for shadowed in items[1:]
         ]
+        self._build_import_index()
         return self.modules
+
+    def _build_import_index(self) -> None:
+        roots = [_ImportRoot(Path("."))]
+        roots.extend(self._setuptools_roots())
+        roots.extend(self._ci_roots())
+        unique: dict[tuple[str, str], _ImportRoot] = {}
+        for root in roots:
+            key = (root.path.as_posix(), root.prefix)
+            previous = unique.get(key)
+            unique[key] = _ImportRoot(
+                root.path, root.prefix,
+                root.preferred or bool(previous and previous.preferred),
+                root.contextual or bool(previous and previous.contextual),
+            )
+        self.import_roots = tuple(unique.values())
+        grouped: dict[str, list[tuple[ModuleInfo, _ImportRoot]]] = {}
+        for root in self.import_roots:
+            absolute_root = self.root / root.path
+            for module in self.modules:
+                try:
+                    relative = module.file.relative_to(absolute_root)
+                except ValueError:
+                    continue
+                parts = list(relative.with_suffix("").parts)
+                if parts[-1] == "__init__":
+                    parts.pop()
+                name = ".".join(filter(None, [root.prefix, *parts]))
+                if name:
+                    grouped.setdefault(name, []).append((module, root))
+        for name, entries in grouped.items():
+            # Collapse a package/module collision inside one import root using
+            # Python's regular-package precedence.  Do not collapse collisions
+            # between roots: without an explicit ordering they are ambiguous.
+            per_root: dict[tuple[str, str], list[tuple[ModuleInfo, _ImportRoot]]] = {}
+            for entry in entries:
+                key = (entry[1].path.as_posix(), entry[1].prefix)
+                per_root.setdefault(key, []).append(entry)
+            selected = [
+                sorted(items, key=lambda item: self._module_preference(item[0]))[0]
+                for items in per_root.values()
+            ]
+            selected.sort(key=lambda item: item[0].relative_path.as_posix())
+            self.import_candidates[name] = tuple(item[0] for item in selected)
+            for module, root in selected:
+                self._candidate_roots[(name, id(module))] = root
+
+    def _setuptools_roots(self) -> list[_ImportRoot]:
+        path = self.root / "pyproject.toml"
+        if not path.is_file():
+            return []
+        try:
+            data = tomllib.loads(path.read_text(encoding="utf-8"))
+        except (OSError, UnicodeError, tomllib.TOMLDecodeError):
+            return []
+        tool = data.get("tool", {})
+        if not isinstance(tool, dict):
+            return []
+        setuptools = tool.get("setuptools", {})
+        package_dir = setuptools.get("package-dir", {}) if isinstance(setuptools, dict) else {}
+        if not isinstance(package_dir, dict):
+            return []
+        result = []
+        for prefix, directory in package_dir.items():
+            if not isinstance(prefix, str) or not isinstance(directory, str):
+                continue
+            relative = Path(directory)
+            if relative.is_absolute() or ".." in relative.parts or not (self.root / relative).is_dir():
+                continue
+            result.append(_ImportRoot(relative, prefix.strip("."), preferred=True))
+        return result
+
+    def _ci_roots(self) -> list[_ImportRoot]:
+        workflows = self.root / ".github" / "workflows"
+        if not workflows.is_dir():
+            return []
+        result: list[_ImportRoot] = []
+        for path in sorted([*workflows.glob("*.yml"), *workflows.glob("*.yaml")]):
+            try:
+                lines = path.read_text(encoding="utf-8").splitlines()
+            except (OSError, UnicodeError):
+                continue
+            block_indent: int | None = None
+            for line_index, line in enumerate(lines):
+                indent = len(line) - len(line.lstrip())
+                if block_indent is not None:
+                    if not line.strip() or indent > block_indent:
+                        continue
+                    block_indent = None
+                block_match = re.fullmatch(
+                    r"(\s*)(-\s*)?[^:#]+:\s*[|>]"
+                    r"(?:[1-9][+-]?|[+-][1-9]?)?\s*(?:#.*)?",
+                    line,
+                )
+                if block_match:
+                    block_indent = len(block_match.group(1)) + len(block_match.group(2) or "")
+                    continue
+                match = re.fullmatch(
+                    r"\s*(?:-\s*)?run:\s*['\"]?([^'\"]+)['\"]?\s*", line,
+                )
+                if not match:
+                    continue
+                command = match.group(1).strip()
+                if any(token in command for token in (";", "&&", "||", "|", "$", "`", "<", ">")):
+                    continue
+                words = command.split()
+                script: str | None = None
+                if len(words) == 2 and re.fullmatch(r"python(?:3(?:\.\d+)?)?", words[0]):
+                    script = words[1]
+                elif words and words[0] == "pyinstaller":
+                    positional = [word for word in words[1:] if not word.startswith("-")]
+                    if len(positional) == 1:
+                        script = positional[0]
+                if not script or not script.endswith(".py"):
+                    continue
+                working_directory = Path(".")
+                for following in lines[line_index + 1:]:
+                    following_indent = len(following) - len(following.lstrip())
+                    directory_match = re.fullmatch(
+                        r"\s*working-directory:\s*['\"]?([^'\"]+)['\"]?\s*",
+                        following,
+                    )
+                    if directory_match:
+                        working_directory = Path(directory_match.group(1).strip())
+                        break
+                    if following.strip() and following_indent <= indent:
+                        break
+                if (working_directory.is_absolute() or ".." in working_directory.parts
+                        or not (self.root / working_directory).is_dir()):
+                    continue
+                relative = working_directory / script
+                if relative.is_absolute() or ".." in relative.parts or not (self.root / relative).is_file():
+                    continue
+                result.append(_ImportRoot(relative.parent, contextual=True))
+        return result
 
     @staticmethod
     def _module_preference(module: ModuleInfo) -> tuple[int, str]:
@@ -112,16 +268,65 @@ class ProjectIndex:
         )
 
     def resolve_module(
-        self, requested: str, current_package: str = "", level: int = 0
+        self, requested: str, current_package: str = "", level: int = 0,
+        current_path: Path | None = None,
     ) -> str | None:
+        return self.resolve_module_result(
+            requested, current_package, level, current_path,
+        ).module
+
+    def resolve_module_result(
+        self, requested: str, current_package: str = "", level: int = 0,
+        current_path: Path | None = None,
+    ) -> ModuleResolution:
         if level:
             package_parts = current_package.split(".") if current_package else []
             keep = max(0, len(package_parts) - level + 1)
             requested = ".".join(package_parts[:keep] + ([requested] if requested else []))
-        if requested in self.by_module:
-            return requested
+        candidates = self.import_candidates.get(requested, ())
+        if candidates:
+            parent_name = requested.rpartition(".")[0]
+            if parent_name:
+                parent = self.resolve_module_result(
+                    parent_name, current_path=current_path,
+                )
+                if parent.status == "conflict":
+                    return ModuleResolution(
+                        "conflict", candidates=tuple(module.module for module in candidates),
+                    )
+                if parent.status == "exact":
+                    parent_module = self.by_module.get(parent.module or "")
+                    if parent_module is None or parent_module.relative_path.name != "__init__.py":
+                        return ModuleResolution("missing")
+                    parent_roots = {
+                        root
+                        for candidate in self.import_candidates.get(parent_name, ())
+                        if candidate.module == parent.module
+                        for root in [self._candidate_roots[(parent_name, id(candidate))]]
+                    }
+                    candidates = tuple(
+                        candidate for candidate in candidates
+                        if self._candidate_roots[(requested, id(candidate))] in parent_roots
+                    )
+                    if not candidates:
+                        return ModuleResolution("missing")
+            preferred = [
+                module for module in candidates
+                if self._candidate_roots[(requested, id(module))].preferred
+                or (
+                    self._candidate_roots[(requested, id(module))].contextual
+                    and current_path is not None
+                    and current_path.is_relative_to(self._candidate_roots[(requested, id(module))].path)
+                )
+            ]
+            effective = preferred or list(candidates)
+            if len(effective) == 1:
+                return ModuleResolution("exact", effective[0].module)
+            return ModuleResolution(
+                "conflict", candidates=tuple(module.module for module in effective),
+            )
         if level:
-            return None
+            return ModuleResolution("missing")
         # The test project uses its repository-qualified import path while the
         # selected analysis root starts deeper.  Accept only that explicit form,
         # not an arbitrary qualified name which happens to share a suffix.
@@ -130,4 +335,5 @@ class ProjectIndex:
             for name in self.by_module
             if requested.endswith(f".{self.root.name}.{name}")
         ]
-        return max(candidates, key=lambda item: len(item.split(".")), default=None)
+        match = max(candidates, key=lambda item: len(item.split(".")), default=None)
+        return ModuleResolution("exact", match) if match else ModuleResolution("missing")

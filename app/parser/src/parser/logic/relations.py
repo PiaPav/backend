@@ -352,8 +352,10 @@ class RelationResolver:
             builtin = binding_kind is None and len(parts) == 1 and parts[0] in _BUILTIN_TYPES
             return ("external", None) if builtin else ("unresolved", None)
         imported = binding
-        if imported.from_lib or imported.local_module is None:
+        if imported.from_lib:
             return "external", None
+        if imported.local_module is None:
+            return "unresolved", None
         class_name = imported.object_name if imported.module and len(parts) == 1 else parts[-1]
         target = self.classes.get((imported.local_module, class_name))
         return ("exact", target) if target is not None else ("unresolved", None)

@@ -18,31 +18,50 @@ def resolve_import_statement(
     level = statement.level if isinstance(statement, ast.ImportFrom) else 0
     package_depth = len(module.package.split(".")) if module.package else 0
     valid_context = level == 0 or level <= package_depth
-    base_module = (
-        index.resolve_module(requested, current_package=module.package, level=level)
+    base = (
+        index.resolve_module_result(
+            requested, current_package=module.package, level=level,
+            current_path=module.relative_path,
+        )
         if isinstance(statement, ast.ImportFrom) and valid_context else None
     )
     result: list[ImportInfo] = []
     for alias_index, alias in enumerate(statement.names):
         if isinstance(statement, ast.Import):
-            resolved = index.resolve_module(alias.name)
+            outcome = index.resolve_module_result(
+                alias.name, current_path=module.relative_path,
+            )
             import_module, object_name = "", alias.name
+            imported_path = alias.name
         else:
             child_requested = f"{requested}.{alias.name}" if requested else alias.name
             child = (
-                index.resolve_module(
+                index.resolve_module_result(
                     child_requested, current_package=module.package, level=level,
+                    current_path=module.relative_path,
                 )
                 if valid_context and alias.name != "*" else None
             )
-            resolved = child or base_module
+            # A conflicting child must not be hidden by an exact base package.
+            # A missing child can still denote an attribute of that base.
+            outcome = (
+                child if child is not None and child.status != "missing"
+                else base
+            )
+            if outcome is None:
+                outcome = index.resolve_module_result("", level=1)
             import_module, object_name = requested, alias.name
+            imported_path = child_requested if child is not None and child.status != "missing" else requested
+        resolved = outcome.module
         result.append(ImportInfo(
             module=import_module,
             object_name=object_name,
             asname=alias.asname,
+            imported_path=imported_path,
             local_module=resolved,
-            from_lib=resolved is None,
+            resolution_kind=outcome.status,
+            candidate_modules=outcome.candidates,
+            from_lib=outcome.status == "missing" and level == 0,
             level=level,
             file=module.file,
             line=getattr(alias, "lineno", statement.lineno),

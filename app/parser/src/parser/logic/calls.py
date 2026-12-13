@@ -285,6 +285,22 @@ class CallResolver:
         return None
 
     @staticmethod
+    def _imported_attribute_path(imported: ImportInfo, syntax: str) -> str | None:
+        """Remap syntax only through the path proven by the import resolver."""
+        if not imported.local_module:
+            return None
+        if imported.asname:
+            suffix = syntax.partition(".")[2]
+            return ".".join(filter(None, [imported.local_module, suffix]))
+        imported_path = imported.imported_path or imported.object_name
+        if syntax == imported_path:
+            return imported.local_module
+        prefix = f"{imported_path}."
+        if syntax.startswith(prefix):
+            return f"{imported.local_module}.{syntax[len(prefix):]}"
+        return None
+
+    @staticmethod
     def _prepare_expression_bindings(body: Iterable[ast.stmt], scope: Scope) -> None:
         visitor = _ExpressionBindingVisitor()
         for statement in body:
@@ -814,9 +830,9 @@ class CallResolver:
             )
             if imported and imported.local_module:
                 if imported.module == "" and not imported.asname:
-                    # A plain dotted import binds only its first component.  Do
-                    # not discard the remaining source attribute path.
-                    semantic = syntax
+                    semantic = self._imported_attribute_path(imported, syntax)
+                    if semantic is None:
+                        return syntax
                 else:
                     semantic = ".".join([imported.local_module, *attributes])
                 parts = semantic.split(".")
@@ -882,8 +898,10 @@ class CallResolver:
             semantic = ".".join(
                 [imported.local_module, imported.object_name, *attributes]
             )
-        elif imported.module == "" and not imported.asname:
-            semantic = syntax
+        elif imported.module == "" and imported.level == 0:
+            semantic = self._imported_attribute_path(imported, syntax)
+            if semantic is None:
+                return None
         else:
             semantic = ".".join([imported.local_module, *attributes])
         parts = semantic.split(".")
@@ -952,8 +970,10 @@ class CallResolver:
         )
         if imported.module and imported_class is not None:
             semantic = ".".join([imported.local_module, imported.object_name, *attributes])
-        elif imported.module == "" and not imported.asname:
-            semantic = syntax
+        elif imported.module == "" and imported.level == 0:
+            semantic = self._imported_attribute_path(imported, syntax)
+            if semantic is None:
+                return None
         else:
             semantic = ".".join([imported.local_module, *attributes])
         parts = semantic.split(".")
@@ -976,7 +996,14 @@ class CallResolver:
                 return "dynamic"
             imported = scope.canonical_import_for(root.id)
             if imported is not None:
-                return imported.resolution if imported.resolution != "exact" else "unresolved"
+                # Callsites have declaration candidate IDs, while an import
+                # conflict only proves competing file IDs.  Do not publish an
+                # ambiguous callsite without truthful declaration candidates.
+                return (
+                    imported.resolution
+                    if imported.resolution not in {"exact", "ambiguous"}
+                    else "unresolved"
+                )
         if isinstance(target, ast.Name):
             if scope.shadows_import(target.id, target):
                 return "dynamic"
