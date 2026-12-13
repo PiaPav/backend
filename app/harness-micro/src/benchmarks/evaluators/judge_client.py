@@ -92,12 +92,16 @@ class JudgeTechnicalResult:
 class LLMJudgeClient:
     """OpenAI-compatible judge client. Construction and import perform no I/O."""
 
-    def __init__(self, config: JudgeConfig, transport: AsyncJudgeTransport | None = None) -> None:
+    def __init__(self, config: JudgeConfig, transport: AsyncJudgeTransport | None = None, *,
+                 validator: jsonschema.Draft202012Validator | None = None,
+                 response_schema: Mapping[str, object] | None = None) -> None:
         self._config = config
         self._transport = transport or _UrlLibTransport()
         self._api_key: str | None = None
         self._connected = False
-        self._validator: jsonschema.Draft202012Validator | None = None
+        self._validator: jsonschema.Draft202012Validator | None = validator
+        self._injected_validator = validator
+        self._response_schema = None if response_schema is None else dict(response_schema)
 
     def __repr__(self) -> str:
         return f"{type(self).__name__}(connected={self._connected})"
@@ -109,7 +113,7 @@ class LLMJudgeClient:
         if not key:
             raise RuntimeError("judge API key environment variable is missing")
         # Schema loading is delayed until explicit lifecycle entry.
-        self._validator = judge_result_validator()
+        self._validator = self._injected_validator or judge_result_validator()
         self._api_key = key
         self._connected = True
 
@@ -133,7 +137,8 @@ class LLMJudgeClient:
             try:
                 raw = await self._transport.request(
                     url=self._config.url or "", headers={"Authorization": f"Bearer {self._api_key}", "Content-Type": "application/json"},
-                    payload={"model": self._config.model or "", "temperature": self._config.temperature, "messages": list(messages), "response_format": {"type": "json_object"}},
+                    payload={"model": self._config.model or "", "temperature": self._config.temperature,
+                             "messages": list(messages), "response_format": {"type": "json_object"}},
                     timeout=self._config.timeout_seconds,
                 )
                 return self._parse_response(raw, started, retries)

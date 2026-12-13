@@ -19,6 +19,8 @@ from urllib.parse import urlsplit
 
 from benchmarks.config import JudgeConfig, load_config
 from benchmarks.evaluators import judge
+from benchmarks.evaluators.adjudication import (adjudication_prompt_resources, adjudication_validator,
+                                                 consensus as adjudication_consensus, validate_adjudication)
 from benchmarks.evaluators.judge_client import LLMJudgeClient, is_valid_judge_result
 from benchmarks.evaluators.matcher import (DIAGNOSTIC_MATCHER_VERSION, LEGACY_MATCHER_VERSION,
                                              MATCHER_VERSION, candidate_matches, matcher_diagnostics)
@@ -236,7 +238,8 @@ def _valid_live_config(config: JudgeConfig) -> bool:
 
 def _preflight(run_path: Path, project_dir: Path, *, effective: ResolvedRunConfiguration,
                config: JudgeConfig, manifest_path: Path | None, require_manifest: bool,
-               diagnostic_matcher: bool = False, full_project_source: bool = False) -> _PreparedReplay:
+               diagnostic_matcher: bool = False, full_project_source: bool = False,
+               compare_historical_judge: bool = True) -> _PreparedReplay:
     if full_project_source and not diagnostic_matcher:
         raise ValueError("full project source requires diagnostic matcher v5")
     if require_manifest and manifest_path is None:
@@ -269,8 +272,8 @@ def _preflight(run_path: Path, project_dir: Path, *, effective: ResolvedRunConfi
     rubric = config.prompt.path.read_bytes()
     settings, safe = _judge_snapshot(config, _sha(rubric))
     saved = run["judge_config"]
-    snapshot_matches = (_same_json(saved, safe) if require_manifest else
-                        all(saved.get(key) == value for key, value in settings.items()))
+    snapshot_matches = (True if not compare_historical_judge else _same_json(saved, safe) if require_manifest else
+                         all(saved.get(key) == value for key, value in settings.items()))
     if (not snapshot_matches or settings["prompt_sha256"] != config.prompt.sha256
             or type(config.evaluations_per_finding) is not int or config.evaluations_per_finding < 1
             or not math.isfinite(config.confidence_threshold) or not 0 <= config.confidence_threshold <= 1):
@@ -408,6 +411,98 @@ async def judge_saved_run_live(
     return result
 
 
+def _adjudication_resources() -> tuple[str, str, dict]:
+    return adjudication_prompt_resources()
+
+
+def _safe_adjudication_envelope(envelope: Mapping[str, object], repeat: int) -> dict:
+    status = envelope.get("status")
+    if status not in {"completed", "judge_error", "infrastructure_error"}:
+        status = "infrastructure_error"
+    row = {"evaluation_repeat": repeat, "status": status,
+           "result": envelope.get("result") if status == "completed" else None}
+    if status != "completed":
+        error = envelope.get("error")
+        code = error.get("type") if isinstance(error, Mapping) else None
+        row["error_code"] = code if code in {
+            "http_error", "transport_error", "provider_error", "provider_response_shape",
+            "invalid_json", "schema_violation",
+        } else "judge_error"
+    usage = envelope.get("usage")
+    if isinstance(usage, Mapping):
+        row["usage"] = {key: value for key, value in usage.items()
+                        if type(value) in (int, float) and not isinstance(value, bool) and math.isfinite(value)}
+    duration = envelope.get("duration_seconds")
+    if type(duration) in (int, float) and not isinstance(duration, bool) and math.isfinite(duration):
+        row["duration_seconds"] = duration
+    return row
+
+
+async def adjudicate_saved_run_live(
+    run_path: Path, project_dir: Path, *, effective: ResolvedRunConfiguration,
+    config: JudgeConfig, manifest_path: Path, output_path: Path,
+    client_factory: Callable[..., object] = LLMJudgeClient,
+) -> dict:
+    """Run the explicit three-vote Detection/Quality protocol and publish a v3 sidecar."""
+    target = Path(output_path)
+    if target.exists() or target.is_symlink():
+        raise FileExistsError(f"output already exists: {target}")
+    if not target.parent.is_dir():
+        raise ValueError(f"output parent is not an existing directory: {target.parent}")
+    if not _valid_live_config(config) or config.evaluations_per_finding != 3:
+        raise ValueError("adjudication requires an enabled transport and exactly three evaluations")
+    prompt, prompt_sha, response_schema = _adjudication_resources()
+    prepared = _preflight(
+        run_path, project_dir, effective=effective, config=config, manifest_path=manifest_path,
+        require_manifest=True, diagnostic_matcher=True, full_project_source=True,
+        compare_historical_judge=False,
+    )
+    all_ids = [card.id for card in prepared.oracle.expected_findings]
+    cards = [asdict(card) for card in prepared.oracle.expected_findings]
+    findings = []
+    if prepared.analysis.issues:
+        client = client_factory(config, validator=adjudication_validator(), response_schema=response_schema)
+        async with client:  # type: ignore[attr-defined]
+            for index, issue in enumerate(prepared.analysis.issues):
+                payload = {"finding": issue.model_dump(mode="json"), "candidate_expected_cards": cards,
+                           "relevant_evidence": prepared.evidence[index],
+                           "matcher_diagnostics": prepared.diagnostics[index]}
+                messages = ({"role": "system", "content": prompt},
+                            {"role": "user", "content": json.dumps(payload, ensure_ascii=False, sort_keys=True)})
+                evaluations = []
+                for repeat in range(1, 4):
+                    technical = (await client.evaluate(messages)).as_dict()  # type: ignore[attr-defined]
+                    if technical.get("status") == "completed" and not validate_adjudication(
+                            technical.get("result"), all_ids):
+                        technical = {"status": "judge_error", "error": {"type": "schema_violation"}}
+                    evaluations.append(_safe_adjudication_envelope(technical, repeat))
+                finding = {"finding_index": index, "expected_issue_ids": all_ids,
+                           "evaluations": evaluations,
+                           "consensus": adjudication_consensus(evaluations, all_ids),
+                           "evidence": {**prepared.evidence[index], "source": {"mode": "full"}},
+                           "matcher_diagnostics": prepared.diagnostics[index]}
+                findings.append(finding)
+    safe_config = {"enabled": config.enabled, "url": config.url, "model": config.model,
+                   "api_key_env": config.api_key_env,
+                   "temperature": config.temperature, "timeout_seconds": config.timeout_seconds,
+                   "max_transport_retries": config.max_transport_retries,
+                   "evaluations_per_finding": 3}
+    result = {"schema_version": 3, "matcher_version": DIAGNOSTIC_MATCHER_VERSION,
+              "run_id": prepared.run["run_id"], "run_sha256": _sha(prepared.raw), "mode": "live_adjudication",
+              "oracle": {key: prepared.run[key] for key in ORACLE_KEYS},
+              "rubric": {"version": "1.0.0", "sha256": prompt_sha,
+                         "schema": "benchmarks/schemas/adjudication_result.schema.json"},
+              "judge_config": safe_config, "effective_scope": prepared.scope,
+              "evidence_binding": prepared.bundle.binding, "source_metadata": prepared.source_metadata,
+              "findings": findings,
+              "provenance": {"source": "verified_producer_export", "graph": "verified_producer_export",
+                             "metrics": "verified_producer_export",
+                             "limitations": ["configured scope does not prove analyzer evidence access",
+                                             "source and free-form provider text are not persisted"]}}
+    write_judge_evidence(target, result)
+    return result
+
+
 def write_judge_evidence(output_path: Path, judge_evidence: dict) -> Path:
     """Publish a complete JSON file once, without replacing any existing path."""
     target = Path(output_path)
@@ -437,6 +532,13 @@ def _parser() -> argparse.ArgumentParser:
     run.add_argument("--project-dir", type=Path, required=True)
     run.add_argument("--manifest", type=Path, required=True)
     run.add_argument("--output", type=Path, required=True)
+    adjudicate = commands.add_parser("adjudicate")
+    adjudicate.add_argument("--live", action="store_true", help="explicitly permit judge network calls")
+    adjudicate.add_argument("--config-dir", type=Path, required=True)
+    adjudicate.add_argument("--run", type=Path, required=True)
+    adjudicate.add_argument("--project-dir", type=Path, required=True)
+    adjudicate.add_argument("--manifest", type=Path, required=True)
+    adjudicate.add_argument("--output", type=Path, required=True)
     return parser
 
 
@@ -448,11 +550,16 @@ def main(argv: Sequence[str] | None = None) -> int:
         benchmark_config = load_config(args.config_dir)
         raw_run = read_stage3_run(args.run.read_bytes())
         effective = resolve_run_configuration(benchmark_config, raw_run["configuration_id"])
-        asyncio.run(judge_saved_run_live(
-            args.run, args.project_dir, effective=effective, config=benchmark_config.judge,
-            manifest_path=args.manifest, output_path=args.output,
-            diagnostic_matcher=args.diagnostic_matcher,
-            full_project_source=args.full_project_source))
+        if args.command == "adjudicate":
+            asyncio.run(adjudicate_saved_run_live(
+                args.run, args.project_dir, effective=effective, config=benchmark_config.judge,
+                manifest_path=args.manifest, output_path=args.output))
+        else:
+            asyncio.run(judge_saved_run_live(
+                args.run, args.project_dir, effective=effective, config=benchmark_config.judge,
+                manifest_path=args.manifest, output_path=args.output,
+                diagnostic_matcher=args.diagnostic_matcher,
+                full_project_source=args.full_project_source))
     except Exception:
         sys.stderr.write(_CLI_ERROR)
         return 2

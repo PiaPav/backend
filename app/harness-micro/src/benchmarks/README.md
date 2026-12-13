@@ -332,6 +332,50 @@ foreach ($case in $cases) {
 подтверждает запись файла, а не успешность всех голосов. Для повторной попытки
 укажите новое имя файла.
 
+### Раздельная оценка Detection и Quality
+
+Экспериментальный протокол `adjudicate` не заменяет историческую команду `judge`.
+Он оценивает сохранённые замечания по всем эталонам и проверенному полному
+снимку исходников. Два голоса за один результат Detection (при совпадении ID
+для `match`) достаточны, даже если третий вызов завершился ошибкой. Оценки
+качества и необходимость их ручной проверки считаются независимо.
+Адаптивное голосование и автоматическая приёмка не включены.
+
+Из `app/harness-micro/src`, с ранее настроенным `BENCHMARK_JUDGE_API_KEY`:
+
+```powershell
+$config = 'benchmarks/runs/judge-config-historical/configs'
+$id = 'mvp-baseline-complex_function-r5'
+$dir = "benchmarks/runs/$id"
+$manifest = 'benchmarks/runs/bundle-complex_function/manifest.json'
+$run = "$dir/run_result.json"
+$output = "$dir/adjudication-v3-pilot-a1.json"
+
+& ../.venv/Scripts/python.exe -B -m benchmarks.saved_judging adjudicate --live `
+    --config-dir $config --run $run --project-dir benchmarks/projects/complex_function `
+    --manifest $manifest --output $output
+
+& ../.venv/Scripts/python.exe -B -m benchmarks.reports.adjudication_report `
+    --config-dir $config --projects-root benchmarks/projects --run $run `
+    --manifest $id $manifest --adjudication $output
+```
+
+Это smoke-проверка Judge, не независимая калибровка. Для калибровки заранее
+зафиксируйте отдельную выборку, не использованную для настройки рубрики, и
+разметьте её без просмотра решений Judge. Отчёт принимает повторяемые `--run`,
+`--manifest`, `--adjudication`. Для создания незаполненного шаблона по одному
+запуску используйте те же `--run` и `--manifest`, но вместо `--adjudication`
+передайте `--create-holdout-template RUN_ID --output NEW_PATH`. Для общей
+выборки объедините массивы `findings` шаблонов: заполните каждую метку выбранных
+запусков (включая отрицательные), `author` и `date`. `match` требует правильного
+`matched_issue_id`, `no_match` — `null`; обоснованную находку вне эталона можно
+отметить `legitimate_novel: true`.
+
+Передайте готовый `--holdout PATH`; для сопоставления на одних замечаниях
+добавьте исторические v5 full-source файлы аргументами `--previous PATH`.
+Отчёт показывает точечные оценки, а не утверждает, что пороги доказаны.
+До независимой приёмки не переоценивайте все 145 сохранённых запусков.
+
 ### Калибровка реального судьи пользователем
 
 Из `app/harness-micro/src` подготовьте офлайн-шаблон (выходной файл не должен

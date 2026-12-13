@@ -69,6 +69,18 @@ def test_lifecycle_is_explicit_and_key_is_private(monkeypatch: pytest.MonkeyPatc
     assert "super-secret" not in repr(client)
 
 
+def test_injected_schema_keeps_deepseek_json_object_transport(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("TEST_JUDGE_KEY", "secret")
+    transport = Transport([_response(json.dumps(_decision()))])
+
+    async def exercise() -> None:
+        async with LLMJudgeClient(_config(), transport, response_schema={"type": "object"}) as client:
+            assert (await client.evaluate([])).status == "completed"
+
+    asyncio.run(exercise())
+    assert transport.calls[0]["payload"]["response_format"] == {"type": "json_object"}
+
+
 def test_connect_fails_fast_for_disabled_or_missing_key(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.delenv("TEST_JUDGE_KEY", raising=False)
     with pytest.raises(RuntimeError, match="enabled"):
