@@ -377,6 +377,17 @@ def test_v5_missing_sidecar_marks_every_oracle_issue_missing(artifact):
     assert group["slots"][2]["quality_status"] == "assessed"
 
 
+def test_v5_rejects_null_source_metadata(artifact):
+    defect = _project("defect", ("high",))
+    slot = _slot(defect, "baseline")
+    run, sidecar, _ = artifact(
+        slot, [("ISSUE-001", 3)], matcher_version=DIAGNOSTIC_MATCHER_VERSION)
+    sidecar["source_metadata"] = None
+
+    with pytest.raises(ValueError, match="full source metadata"):
+        build_report(dict(schema_version=1, slots=[slot]), [defect], [run], [sidecar])
+
+
 def test_mvp_clean_project_reports_emission_and_adjudication_coverage(artifact):
     clean = _project("clean_project")
     slots = [_slot(clean, "baseline", repeat) for repeat in range(1, 4)]

@@ -14,7 +14,8 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Sequence
 
-from benchmarks.artifacts import ArtifactDescriptor, ProducerArtifactBundle, load_artifact_bundle
+from benchmarks.artifacts import (_bundle_entry, ArtifactDescriptor, ProducerArtifactBundle,
+                                  load_artifact_bundle)
 from benchmarks.project import ExpectedFinding, ProjectOracle, load_project
 
 
@@ -122,6 +123,28 @@ class EvidenceBundle:
 
     def _missing(self, reason: str) -> dict[str, str]:
         return {"status": "unavailable", "reason": reason}
+
+    def full_source(self, maximum_bytes: int) -> tuple[dict[str, Any], dict[str, Any]]:
+        """Return verified UTF-8 snapshot text plus compact persistence metadata."""
+        files = self.binding["source"]["files"]
+        total = sum(row["size_bytes"] for row in files)
+        if total > maximum_bytes:
+            raise ValueError("full project source exceeds the byte limit")
+        payload = []
+        for row in files:
+            path = _bundle_entry(self._bundle.source_root, row["path"], "bound source file")
+            with path.open("rb") as source:
+                data = source.read(row["size_bytes"] + 1)
+            if len(data) != row["size_bytes"] or _sha(data) != row["sha256"]:
+                raise ValueError("producer source snapshot changed after manifest validation")
+            try:
+                text = data.decode("utf-8")
+            except UnicodeError as error:
+                raise ValueError("full project source must be UTF-8") from error
+            payload.append({"path": row["path"], "start_line": 1, "text": text})
+        metadata = {"mode": "full", "file_count": len(files), "size_bytes": total,
+                    "source_snapshot_sha256": self.binding["source_snapshot_sha256"]}
+        return {"status": "available", **metadata, "files": payload}, metadata
 
     def _dependency(self, card: ExpectedFinding) -> dict[str, Any]:
         descriptor = self._bundle.graph_artifacts.get("dependency.files")

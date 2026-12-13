@@ -166,7 +166,8 @@ def _scope(artifact: dict, run: dict) -> dict:
     return scope
 
 
-def _evidence(value, scope: dict, location: str | None, replayed: dict | None = None) -> dict:
+def _evidence(value, scope: dict, location: str | None, replayed: dict | None = None,
+              full_source: dict | None = None) -> dict:
     evidence = _object(value, "evidence")
     missing = {"status": "missing", "reason": "not_replayed"}
     expected_replay = replayed or {"graph": missing, "metrics": missing}
@@ -174,7 +175,9 @@ def _evidence(value, scope: dict, location: str | None, replayed: dict | None = 
             any(not _same(evidence[k], expected_replay[k]) for k in ("graph", "metrics"))):
         raise ValueError("invalid replay evidence")
     source = _object(evidence["source"], "source evidence")
-    if not scope["source_access_configured"]:
+    if full_source is not None:
+        valid = source == {"mode": "full"}
+    elif not scope["source_access_configured"]:
         valid = source == {"status": "missing", "reason": "outside_effective_scope"}
     elif location is None:
         valid = source == {"status": "missing", "reason": "no_exact_location"}
@@ -209,6 +212,17 @@ def _judgments(artifact: dict, run: dict, candidates: list[list[str]],
         candidates = [row["expected_issue_ids"] for row in candidate_matches(
             LLMAnalysis.model_validate(run["llm_analysis"]), oracle, version=matcher_version)]
     scope = _scope(artifact, run)
+    source_metadata = None
+    if "source_metadata" in artifact:
+        source_metadata = artifact["source_metadata"]
+        if matcher_version != DIAGNOSTIC_MATCHER_VERSION or bundle is None:
+            raise ValueError("full source metadata requires diagnostic v5 and a verified manifest")
+        files = bundle.binding["source"]["files"]
+        expected_source = {"mode": "full", "file_count": len(files),
+                           "size_bytes": sum(row["size_bytes"] for row in files),
+                           "source_snapshot_sha256": bundle.binding["source_snapshot_sha256"]}
+        if not _same(source_metadata, expected_source):
+            raise ValueError("invalid full source metadata")
     settings = run["judge_config"]
     repeats = settings["evaluations_per_finding"]
     if type(repeats) is not int:
@@ -231,7 +245,8 @@ def _judgments(artifact: dict, run: dict, candidates: list[list[str]],
             raise ValueError("historical sidecar cannot contain matcher diagnostics")
         replayed = bundle.select_for_judging([cards[key] for key in ids]) if bundle is not None else None
         evidence = _evidence(item.get("evidence"), scope,
-                             run["llm_analysis"]["issues"][index]["location"], replayed)
+                              run["llm_analysis"]["issues"][index]["location"], replayed,
+                              source_metadata)
         evaluations = _array(item.get("evaluations"), "evaluations")
         if len(evaluations) != repeats:
             raise ValueError("invalid evaluation repeat count")
@@ -424,6 +439,7 @@ def build_report(
     judged = {}
     report_mode = None
     matcher_family = None
+    source_mode = None
     live_snapshot = None
     for source in judges:
         judge = _judge_version(source if isinstance(source, dict) else _decode(Path(source).read_bytes()))
@@ -444,6 +460,10 @@ def build_report(
         if matcher_family is not None and matcher_family != family:
             raise ValueError("cannot mix diagnostic v5 and historical scorer sidecars")
         matcher_family = family
+        current_source_mode = "full" if "source_metadata" in judge else "snippet"
+        if source_mode is not None and source_mode != current_source_mode:
+            raise ValueError("cannot mix v5 snippet and full source sidecars")
+        source_mode = current_source_mode
         if mode == "live":
             snapshot_value = _object(judge.get("judge_config"), "judge_config")
             if not _same(snapshot_value, bound[key]["judge_config"]):

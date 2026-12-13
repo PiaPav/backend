@@ -1,6 +1,7 @@
 import asyncio
 import hashlib
 import json
+import shutil
 from dataclasses import replace
 from pathlib import Path
 from types import SimpleNamespace
@@ -14,8 +15,10 @@ from benchmarks.run_result import build_run_result
 from benchmarks.reports.build_report import build_report
 from benchmarks.saved_judging import (main, _source, judge_saved_run, judge_saved_run_live,
                                       review_reasons, write_judge_evidence)
+from benchmarks.tests.test_artifacts import _write_opaque_export
 from benchmarks.tests.test_stage3_result import inputs  # noqa: F401 - shared fixture
 from benchmarks.reports import build_report as build_report_module
+from benchmarks import saved_judging as saved_judging_module
 
 
 class Scripted:
@@ -93,6 +96,17 @@ def synthetic_live_snapshot():
         return config, run
 
     return make
+
+
+@pytest.fixture
+def full_source_manifest(tmp_path, inputs):
+    oracle = inputs[0]
+    export = tmp_path / "full-source-export"
+    export.mkdir()
+    manifest, _ = _write_opaque_export(export)
+    shutil.rmtree(export / "source")
+    shutil.copytree(oracle.project_dir / "project", export / "source")
+    return manifest
 
 
 def _judge(path, inputs, evaluator, config=None, manifest_path=None):
@@ -193,6 +207,83 @@ def test_v5_diagnostics_are_advisory_reproducible_and_all_cards_are_judged(input
     damaged["findings"][0]["matcher_diagnostics"]["violation_codes"].append("invalid_location")
     with pytest.raises(ValueError, match="diagnostics"):
         build_report(plan, [oracle], [path], [damaged])
+
+
+def test_v5_full_project_source_uses_verified_snapshot_without_persisting_text(
+        inputs, tmp_path, full_source_manifest):
+    oracle, resolved, envelope, telemetry = inputs
+    run = build_run_result(*inputs)
+    path = tmp_path / "run.json"
+    path.write_text(json.dumps(run), encoding="utf-8")
+    manifest = full_source_manifest
+    evaluator = Scripted()
+
+    sidecar = asyncio.run(judge_saved_run(
+        path, oracle.project_dir, effective=resolved, config=load_config().judge,
+        evaluator=evaluator, manifest_path=manifest, diagnostic_matcher=True,
+        full_project_source=True,
+    ))
+
+    source = evaluator.payloads[0]["relevant_evidence"]["source"]
+    assert {row["path"] for row in source["files"]} >= {
+        "package_a/service.py", "package_b/repository.py"}
+    assert all(row["start_line"] == 1 for row in source["files"])
+    def contains_text_key(value):
+        if isinstance(value, dict):
+            return "text" in value or any(contains_text_key(item) for item in value.values())
+        if isinstance(value, list):
+            return any(contains_text_key(item) for item in value)
+        return False
+
+    assert all(not contains_text_key(finding["evidence"]["source"])
+               for finding in sidecar["findings"])
+    assert not contains_text_key(sidecar["source_metadata"])
+    assert sidecar["findings"][0]["evidence"]["source"] == {"mode": "full"}
+
+    slot = {key: run[key] for key in ("project_id", "project_version", "project_sha256",
+                                      "configuration_id", "configuration_sha256", "repeat")}
+    plan = {"schema_version": 1, "slots": [slot]}
+    build_report(plan, [oracle], [path], [sidecar], manifests={run["run_id"]: manifest})
+    damaged = json.loads(json.dumps(sidecar))
+    damaged["source_metadata"]["size_bytes"] += 1
+    with pytest.raises(ValueError, match="full source metadata"):
+        build_report(plan, [oracle], [path], [damaged], manifests={run["run_id"]: manifest})
+
+    snippet_run = dict(run, run_id=f'{run["run_id"]}-snippet', repeat=run["repeat"] + 1)
+    snippet_path = tmp_path / "snippet-run.json"
+    snippet_path.write_text(json.dumps(snippet_run), encoding="utf-8")
+    snippet = asyncio.run(judge_saved_run(
+        snippet_path, oracle.project_dir, effective=resolved, config=load_config().judge,
+        evaluator=Scripted(), manifest_path=manifest, diagnostic_matcher=True,
+    ))
+    snippet_slot = {key: snippet_run[key] for key in (
+        "project_id", "project_version", "project_sha256", "configuration_id",
+        "configuration_sha256", "repeat")}
+    mixed_plan = {"schema_version": 1, "slots": [slot, snippet_slot]}
+    manifests = {run["run_id"]: manifest, snippet_run["run_id"]: manifest}
+    build_report({"schema_version": 1, "slots": [snippet_slot]}, [oracle],
+                 [snippet_path], [snippet], manifests={snippet_run["run_id"]: manifest})
+    with pytest.raises(ValueError, match="snippet and full source"):
+        build_report(mixed_plan, [oracle], [path, snippet_path], [sidecar, snippet],
+                     manifests=manifests)
+
+
+def test_v5_full_project_source_overflow_fails_before_judge(
+        inputs, tmp_path, monkeypatch, full_source_manifest):
+    oracle, resolved, _, _ = inputs
+    path = tmp_path / "run.json"
+    path.write_text(json.dumps(build_run_result(*inputs)), encoding="utf-8")
+    manifest = full_source_manifest
+    evaluator = Scripted()
+    monkeypatch.setattr(saved_judging_module, "_SOURCE_BYTES", 1)
+
+    with pytest.raises(ValueError, match="byte limit"):
+        asyncio.run(judge_saved_run(
+            path, oracle.project_dir, effective=resolved, config=load_config().judge,
+            evaluator=evaluator, manifest_path=manifest, diagnostic_matcher=True,
+            full_project_source=True,
+        ))
+    assert not evaluator.payloads
 
 
 @pytest.mark.parametrize("field, message", [

@@ -294,6 +294,44 @@ $manifest = 'benchmarks/producer_exports/import_cycle/manifest.json'
 без него отчет включает и однофакторные варианты. Судья по-прежнему
 `uncalibrated`, поэтому отчёт не выбирает production-конфигурацию.
 
+### Пилот Judge v5 с полным исходным кодом
+
+Флаг `--full-project-source` вместе с `--diagnostic-matcher` заменяет
+фрагмент по `location` полным UTF-8 исходным снимком из проверенного bundle.
+Файлы передаются с относительными путями. Снимок нужен только судье и не
+означает, что анализатор видел этот код. Невалидный `location` по-прежнему
+отмечается отдельно. При размере исходников больше 64 КиБ проверка завершается
+до сетевых вызовов, без обрезки и без перехода к фрагментам. Исходный текст не
+сохраняется в файле оценки или отчёте. Оценки по фрагментам и по полному коду
+нужно сравнивать в двух отдельных отчётах.
+
+Из `app/harness-micro/src` с `BENCHMARK_JUDGE_API_KEY` в окружении и уже
+подготовленной копией исторической конфигурации:
+
+```powershell
+$config = 'benchmarks/runs/judge-config-historical/configs'
+$cases = @{Project='complex_function'; Repeat=5},
+         @{Project='coupled_class'; Repeat=1},
+         @{Project='clean_project'; Repeat=1}
+foreach ($case in $cases) {
+    $project = $case.Project
+    $dir = "benchmarks/runs/mvp-baseline-$project-r$($case.Repeat)"
+    $output = "$dir/judge-v5-full-source-a1.json"
+    Write-Host "Оцениваю $dir"
+    & ../.venv/Scripts/python.exe -B -m benchmarks.saved_judging judge --live `
+        --diagnostic-matcher --full-project-source --config-dir $config `
+        --run "$dir/run_result.json" --project-dir "benchmarks/projects/$project" `
+        --manifest "benchmarks/runs/bundle-$project/manifest.json" --output $output
+    if ($LASTEXITCODE -ne 0) { throw "Пилот остановлен: $dir" }
+    Write-Host "Файл записан: $output"
+}
+```
+
+Сравните с `judge-v5-pilot-a1.json` этих же прогонов. Модель, настройки
+консенсуса и исходные ответы анализатора остаются прежними. Код выхода `0`
+подтверждает запись файла, а не успешность всех голосов. Для повторной попытки
+укажите новое имя файла.
+
 ### Калибровка реального судьи пользователем
 
 Из `app/harness-micro/src` подготовьте офлайн-шаблон (выходной файл не должен
