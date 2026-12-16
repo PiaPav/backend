@@ -41,6 +41,7 @@ class _ImportRoot:
     prefix: str = ""
     preferred: bool = False
     contextual: bool = False
+    fallback: bool = False
 
 
 class ProjectIndex:
@@ -101,6 +102,7 @@ class ProjectIndex:
         roots = [_ImportRoot(Path("."))]
         roots.extend(self._setuptools_roots())
         roots.extend(self._ci_roots())
+        roots.extend(self._flat_src_fallback_roots())
         unique: dict[tuple[str, str], _ImportRoot] = {}
         for root in roots:
             key = (root.path.as_posix(), root.prefix)
@@ -109,6 +111,7 @@ class ProjectIndex:
                 root.path, root.prefix,
                 root.preferred or bool(previous and previous.preferred),
                 root.contextual or bool(previous and previous.contextual),
+                root.fallback and (previous is None or previous.fallback),
             )
         self.import_roots = tuple(unique.values())
         grouped: dict[str, list[tuple[ModuleInfo, _ImportRoot]]] = {}
@@ -118,6 +121,8 @@ class ProjectIndex:
                 try:
                     relative = module.file.relative_to(absolute_root)
                 except ValueError:
+                    continue
+                if root.fallback and not self._is_safe_fallback_module(relative):
                     continue
                 parts = list(relative.with_suffix("").parts)
                 if parts[-1] == "__init__":
@@ -141,6 +146,22 @@ class ProjectIndex:
             self.import_candidates[name] = tuple(item[0] for item in selected)
             for module, root in selected:
                 self._candidate_roots[(name, id(module))] = root
+
+    def _flat_src_fallback_roots(self) -> list[_ImportRoot]:
+        src = self.root / "src"
+        if not (src / "main.py").is_file() or (src / "__init__.py").is_file():
+            return []
+        return [_ImportRoot(Path("src"), fallback=True)]
+
+    def _is_safe_fallback_module(self, relative: Path) -> bool:
+        """Expose flat modules and children of regular, physically present packages."""
+        if len(relative.parts) == 1:
+            return True
+        package_parts = relative.parts[:-1]
+        return all(
+            (self.root / "src" / Path(*package_parts[:depth]) / "__init__.py").is_file()
+            for depth in range(1, len(package_parts) + 1)
+        )
 
     def _setuptools_roots(self) -> list[_ImportRoot]:
         path = self.root / "pyproject.toml"
@@ -278,17 +299,31 @@ class ProjectIndex:
     def resolve_module_result(
         self, requested: str, current_package: str = "", level: int = 0,
         current_path: Path | None = None,
+        _allow_fallback: bool | None = None,
     ) -> ModuleResolution:
+        if _allow_fallback is None:
+            _allow_fallback = level == 0
         if level:
             package_parts = current_package.split(".") if current_package else []
             keep = max(0, len(package_parts) - level + 1)
             requested = ".".join(package_parts[:keep] + ([requested] if requested else []))
-        candidates = self.import_candidates.get(requested, ())
+        candidates = tuple(
+            candidate for candidate in self.import_candidates.get(requested, ())
+            if not self._candidate_roots[(requested, id(candidate))].fallback
+            or (
+                _allow_fallback
+                and current_path is not None
+                and current_path.is_relative_to(
+                    self._candidate_roots[(requested, id(candidate))].path
+                )
+            )
+        )
         if candidates:
             parent_name = requested.rpartition(".")[0]
             if parent_name:
                 parent = self.resolve_module_result(
                     parent_name, current_path=current_path,
+                    _allow_fallback=_allow_fallback,
                 )
                 if parent.status == "conflict":
                     return ModuleResolution(

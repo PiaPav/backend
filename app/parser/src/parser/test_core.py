@@ -320,6 +320,82 @@ def test_setuptools_src_root_resolves_canonical_file_call_and_type(tmp_path: Pat
     } == {"src.client.Client"}
 
 
+def test_flat_src_fallback_is_limited_to_absolute_importers_inside_src(tmp_path: Path) -> None:
+    source = tmp_path / "repository"
+    (source / "src").mkdir(parents=True)
+    (source / "src" / "main.py").write_text("import client\n", encoding="utf-8")
+    (source / "src" / "client.py").write_text("value = 1\n", encoding="utf-8")
+    (source / "outside.py").write_text("import client\n", encoding="utf-8")
+
+    analyzer = ProjectAnalyzer(source)
+    analyzer.analyze()
+    imports = {
+        module.relative_path.as_posix(): module.canonical_imports[0]
+        for module in analyzer.index.modules
+        if module.canonical_imports
+    }
+
+    assert imports["src/main.py"].local_module == "src.client"
+    assert imports["src/main.py"].resolution == "exact"
+    assert imports["outside.py"].local_module is None
+    assert imports["outside.py"].resolution_kind == "missing"
+    assert imports["outside.py"].resolution == "external"
+
+
+def test_flat_src_fallback_does_not_override_repository_collision(tmp_path: Path) -> None:
+    source = tmp_path / "repository"
+    (source / "src").mkdir(parents=True)
+    (source / "client.py").write_text("value = 0\n", encoding="utf-8")
+    (source / "src" / "client.py").write_text("value = 1\n", encoding="utf-8")
+    (source / "src" / "main.py").write_text("import client\n", encoding="utf-8")
+
+    analyzer = ProjectAnalyzer(source)
+    analyzer.analyze()
+    main = next(item for item in analyzer.index.modules if item.relative_path == Path("src/main.py"))
+    imported = main.canonical_imports[0]
+
+    assert imported.local_module is None
+    assert imported.resolution == "ambiguous"
+    assert set(imported.candidate_modules) == {"client", "src.client"}
+
+
+def test_flat_src_fallback_cannot_cross_repository_package_shadow(tmp_path: Path) -> None:
+    source = tmp_path / "repository"
+    (source / "pkg").mkdir(parents=True)
+    (source / "src" / "pkg").mkdir(parents=True)
+    (source / "pkg" / "__init__.py").write_text("", encoding="utf-8")
+    (source / "src" / "pkg" / "child.py").write_text("value = 1\n", encoding="utf-8")
+    (source / "src" / "main.py").write_text("import pkg.child\n", encoding="utf-8")
+
+    analyzer = ProjectAnalyzer(source)
+    analyzer.analyze()
+    main = next(item for item in analyzer.index.modules if item.relative_path == Path("src/main.py"))
+    imported = main.canonical_imports[0]
+
+    assert imported.local_module is None
+    assert imported.resolution_kind == "missing"
+    assert imported.resolution == "external"
+
+
+def test_explicit_src_root_deduplicates_and_outweighs_fallback(tmp_path: Path) -> None:
+    source = tmp_path / "repository"
+    (source / "src").mkdir(parents=True)
+    (source / "pyproject.toml").write_text(
+        '[tool.setuptools]\npackage-dir = {"" = "src"}\n', encoding="utf-8"
+    )
+    (source / "client.py").write_text("value = 0\n", encoding="utf-8")
+    (source / "src" / "client.py").write_text("value = 1\n", encoding="utf-8")
+    (source / "src" / "main.py").write_text("import client\n", encoding="utf-8")
+
+    analyzer = ProjectAnalyzer(source)
+    analyzer.analyze()
+    main = next(item for item in analyzer.index.modules if item.relative_path == Path("src/main.py"))
+    imported = main.canonical_imports[0]
+
+    assert imported.local_module == "src.client"
+    assert imported.resolution == "exact"
+
+
 def test_plain_import_uses_confirmed_src_remapping_for_legacy_calls_and_types(tmp_path: Path) -> None:
     source = tmp_path / "repository"
     (source / "src").mkdir(parents=True)
@@ -350,7 +426,7 @@ def test_plain_import_uses_confirmed_src_remapping_for_legacy_calls_and_types(tm
     )
 
 
-def test_valid_toml_with_non_table_tool_does_not_enable_setuptools_root(tmp_path: Path) -> None:
+def test_valid_toml_with_non_table_tool_does_not_prioritize_src_root(tmp_path: Path) -> None:
     source = tmp_path / "repository"
     (source / "src").mkdir(parents=True)
     (source / "pyproject.toml").write_text('tool = "not-a-table"\n', encoding="utf-8")
@@ -358,9 +434,13 @@ def test_valid_toml_with_non_table_tool_does_not_enable_setuptools_root(tmp_path
     (source / "src" / "client.py").write_text("value = 1\n", encoding="utf-8")
     (source / "src" / "main.py").write_text("import client\n", encoding="utf-8")
 
-    dto = json.loads(parse_project(source, tmp_path / "graph.json").read_text(encoding="utf-8"))
-    reference = next(item for item in dto["import_references"] if item["name"] == "client")
-    assert reference["target_id"] == "file:client.py"
+    analyzer = ProjectAnalyzer(source)
+    analyzer.analyze()
+    main = next(item for item in analyzer.index.modules if item.relative_path == Path("src/main.py"))
+    imported = main.canonical_imports[0]
+
+    assert imported.local_module is None
+    assert imported.resolution == "ambiguous"
 
 
 def test_repository_qualified_plain_import_keeps_call_compatibility(tmp_path: Path) -> None:
@@ -466,21 +546,21 @@ def test_single_line_github_action_script_root_is_contextual_and_fails_closed(tm
 
 def test_ci_root_ignores_block_scalar_text_and_mismatched_working_directory(tmp_path: Path) -> None:
     source = tmp_path / "repository"
-    (source / "src").mkdir(parents=True)
+    (source / "application").mkdir(parents=True)
     (source / "elsewhere").mkdir()
     (source / ".github" / "workflows").mkdir(parents=True)
     (source / "client.py").write_text("value = 0\n", encoding="utf-8")
-    (source / "src" / "client.py").write_text("value = 1\n", encoding="utf-8")
-    (source / "src" / "main.py").write_text("import client\n", encoding="utf-8")
+    (source / "application" / "client.py").write_text("value = 1\n", encoding="utf-8")
+    (source / "application" / "entrypoint.py").write_text("import client\n", encoding="utf-8")
     (source / ".github" / "workflows" / "build.yml").write_text(
         "steps:\n"
         "  - run: |- # shell commands, not workflow keys\n"
-        "      run: python src/main.py\n"
+        "      run: python application/entrypoint.py\n"
         "  - description: |2- # arbitrary block scalar keys are ignored too\n"
-        "      run: python src/main.py\n"
+        "      run: python application/entrypoint.py\n"
         "  - notes: >+\n"
-        "      run: python src/main.py\n"
-        "  - run: python src/main.py\n"
+        "      run: python application/entrypoint.py\n"
+        "  - run: python application/entrypoint.py\n"
         "    working-directory: elsewhere\n",
         encoding="utf-8",
     )
