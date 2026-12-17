@@ -764,18 +764,22 @@ class CallResolver:
             targets = statement.targets
         elif isinstance(statement, (ast.For, ast.AsyncFor)):
             targets = [statement.target]
-        self._bind_targets(scope, targets)
         type_name: str | None = ast.unparse(annotation) if annotation is not None else None
-        if type_name is None and isinstance(value, ast.Call) and not isinstance(statement, ast.AugAssign):
+        class_target: TargetRef | None = None
+        if isinstance(value, ast.Call) and not isinstance(statement, ast.AugAssign):
+            # Python evaluates the RHS before rebinding the LHS.  Resolve the
+            # constructor while an imported alias used by the RHS is still
+            # visible, and keep this proof independent of any annotation.
             resolved = self.resolve_target(value.func, module, scope, owner)
-            if resolved.endswith(".__init__"):
+            if type_name is None and resolved.endswith(".__init__"):
                 type_name = resolved[: -len(".__init__")]
             canonical = self.canonical_target(value.func, module, scope, owner)
             class_target = self._class_ref_for_constructor(canonical)
-            if class_target is not None:
-                for target in targets:
-                    if isinstance(target, (ast.Name, ast.Attribute)):
-                        scope.bind_canonical_type(dotted_name(target), class_target)
+        self._bind_targets(scope, targets)
+        if class_target is not None:
+            for target in targets:
+                if isinstance(target, (ast.Name, ast.Attribute)):
+                    scope.bind_canonical_type(dotted_name(target), class_target)
         if type_name:
             for target in targets:
                 if isinstance(target, (ast.Name, ast.Attribute)):

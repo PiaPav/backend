@@ -47,3 +47,38 @@ def test_piapav_cli_main_imports_client(tmp_path: Path) -> None:
         f"missing exact imports edge {expected_edge!r} while parsing {checkout_root!s}; "
         f"imports edges: {import_edges!r}; diagnostics: {graph['diagnostics']!r}"
     )
+
+    httpx_references = [
+        reference
+        for reference in graph["import_references"]
+        if reference["name"] == "httpx"
+    ]
+    assert httpx_references, "expected the checkout to import external package httpx"
+    assert all(
+        reference["resolution"] == "external" and reference["target_id"] is None
+        for reference in httpx_references
+    )
+
+    close_method = next(
+        node for node in graph["nodes"]
+        if node["kind"] == "method"
+        and node["path"] == "src/client.py"
+        and node["qualified_name"].endswith(".Client.close")
+    )
+    close_calls = [
+        callsite for callsite in graph["callsites"]
+        if callsite["location"]["path"] == "src/main.py"
+        and callsite["expression"] == "client.close()"
+    ]
+    assert close_calls
+    assert all(
+        callsite["resolution"] == "exact"
+        and callsite["target_id"] == close_method["id"]
+        for callsite in close_calls
+    )
+    assert any(
+        edge["kind"] == "calls"
+        and edge["target_id"] == close_method["id"]
+        and any(callsite["caller_id"] == edge["source_id"] for callsite in close_calls)
+        for edge in graph["edges"]
+    )

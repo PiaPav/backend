@@ -1063,6 +1063,60 @@ def test_rebinding_and_branch_merges_drop_unproven_exact_targets(tmp_path: Path)
     )
 
 
+def test_exact_constructor_proof_survives_annotations_but_not_unknown_rebinding(
+    tmp_path: Path,
+) -> None:
+    source = tmp_path / "source"
+    source.mkdir()
+    (source / "provider.py").write_text(
+        "class Client:\n    def request(self): pass\n    def close(self): pass\n",
+        encoding="utf-8",
+    )
+    (source / "consumer.py").write_text(
+        "from provider import Client as ImportedClient\n"
+        "def annotated():\n"
+        "    client: object = ImportedClient()\n"
+        "    client.request()\n"
+        "    client.close()\n"
+        "def rebound(other):\n"
+        "    client = ImportedClient()\n"
+        "    client = other\n"
+        "    client.request()\n"
+        "    client.close()\n"
+        "def merged(flag, other):\n"
+        "    if flag:\n        client = ImportedClient()\n"
+        "    else:\n        client = ImportedClient()\n"
+        "    client.request()\n"
+        "    client.close()\n"
+        "    if flag:\n        uncertain = ImportedClient()\n"
+        "    else:\n        uncertain = other\n"
+        "    uncertain.request()\n"
+        "    uncertain.close()\n",
+        encoding="utf-8",
+    )
+    dto = json.loads(parse_project(source, tmp_path / "graph.json").read_text(encoding="utf-8"))
+    methods = {
+        node["id"]: node["qualified_name"]
+        for node in dto["nodes"]
+        if node["kind"] == "method"
+    }
+    receiver_calls = [
+        item for item in dto["callsites"]
+        if item["expression"] in {
+            "client.request()", "client.close()", "uncertain.request()", "uncertain.close()",
+        }
+    ]
+    exact = [item for item in receiver_calls if item["resolution"] == "exact"]
+    uncertain = [item for item in receiver_calls if item["resolution"] != "exact"]
+
+    assert len(exact) == 4
+    assert {methods[item["target_id"]] for item in exact} == {
+        "provider.Client.request", "provider.Client.close",
+    }
+    assert len(uncertain) == 4
+    assert all(item["target_id"] is None for item in uncertain)
+
+
 def test_lambda_defaults_execute_in_outer_scope_but_lambda_body_is_omitted(tmp_path: Path) -> None:
     source = tmp_path / "source"
     source.mkdir()
