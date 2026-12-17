@@ -1778,7 +1778,9 @@ def test_semantics3_structural_locations_and_scope_boundaries_match_legacy(tmp_p
     assert legacy["self_attribute_accesses"] == []
 
 
-def test_semantics5_emits_occurrence_level_constants_with_unique_ids(tmp_path: Path) -> None:
+def test_canonical_constants_keep_existing_ordinals_when_new_declarations_are_added(
+    tmp_path: Path,
+) -> None:
     source = tmp_path / "source"
     source.mkdir()
     (source / "constants.py").write_text(
@@ -1791,12 +1793,55 @@ def test_semantics5_emits_occurrence_level_constants_with_unique_ids(tmp_path: P
     legacy = _legacy_file(source, "constants")["constants"]
 
     assert [item["name"] for item in legacy] == ["A", "B", "A", "A", "C"]
-    assert [item["qualified_name"].rsplit(".", 1)[-1] for item in constants] == ["A", "B", "A", "A", "C"]
-    assert len({item["id"] for item in constants}) == 5
-    assert all(item["parent_id"] == "file:constants.py" for item in constants)
     assert [item["qualified_name"].rsplit(".", 1)[-1] for item in constants] == [
+        "A", "B", "A", "A", "C", "D",
+    ]
+    assert [item["id"] for item in constants] == [
+        "constant:constants.py:1:0:A:1",
+        "constant:constants.py:1:0:B:2",
+        "constant:constants.py:2:0:A:3",
+        "constant:constants.py:2:0:A:4",
+        "constant:constants.py:3:0:C:5",
+        "constant:constants.py:4:0:D:6",
+    ]
+    assert len({item["id"] for item in constants}) == 6
+    assert all(item["parent_id"] == "file:constants.py" for item in constants)
+    assert [item["qualified_name"].rsplit(".", 1)[-1] for item in constants[:5]] == [
         item["name"] for item in legacy
     ]
+
+
+def test_canonical_module_declarations_include_nonliteral_rhs_without_changing_legacy(
+    tmp_path: Path,
+) -> None:
+    source = tmp_path / "source"
+    source.mkdir()
+    (source / "constants.py").write_text(
+        "A = 1\nD = factory()\nB: str = make_value()\nC: int\nobj.value = other()\n",
+        encoding="utf-8",
+    )
+
+    graph_path, index_path = parse_project_with_source_index(
+        source, tmp_path / "graph.json", tmp_path / "source-index.json"
+    )
+    graph = json.loads(graph_path.read_text(encoding="utf-8"))
+    constants = [node for node in graph["nodes"] if node["kind"] == "constant"]
+    legacy = _legacy_file(source, "constants")["constants"]
+    source_index = json.loads(index_path.read_text(encoding="utf-8"))
+
+    assert [item["name"] for item in legacy] == ["A", "C"]
+    assert [item["qualified_name"] for item in constants] == [
+        "constants.A", "constants.D", "constants.B", "constants.C",
+    ]
+    assert [item["id"] for item in constants] == [
+        "constant:constants.py:1:0:A:1",
+        "constant:constants.py:2:0:D:3",
+        "constant:constants.py:3:0:B:4",
+        "constant:constants.py:4:0:C:2",
+    ]
+    assert set(source_index["files"]["constants.py"]["constants"]) == {
+        "A", "D", "B", "C",
+    }
 
 
 def test_semantics5_class_kind_matches_legacy_class_type(tmp_path: Path) -> None:

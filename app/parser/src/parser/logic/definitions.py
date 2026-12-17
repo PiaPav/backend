@@ -201,8 +201,8 @@ def _called_name(node: ast.expr | None) -> str | None:
 
 def _module_constant(
     node: ast.Assign | ast.AnnAssign, module: ModuleInfo
-) -> list[FieldInfo]:
-    """Collect literal assignments declared directly in a module."""
+) -> tuple[list[FieldInfo], list[FieldInfo]]:
+    """Collect legacy constants and canonical direct-name declarations."""
     if isinstance(node, ast.Assign):
         targets = node.targets
         value = node.value
@@ -212,9 +212,7 @@ def _module_constant(
         value = node.value
         annotation = annotation_value(node.annotation)
     literal_nodes = (ast.Constant, ast.List, ast.Tuple, ast.Dict, ast.Set, ast.UnaryOp)
-    if value is not None and not isinstance(value, literal_nodes):
-        return []
-    return [
+    canonical = [
         FieldInfo(
             name=target.id,
             annotation=annotation,
@@ -227,6 +225,8 @@ def _module_constant(
         for target in targets
         if isinstance(target, ast.Name)
     ]
+    legacy = canonical if value is None or isinstance(value, literal_nodes) else []
+    return legacy, canonical
 
 
 def collect_definitions(
@@ -262,4 +262,6 @@ def collect_definitions(
         elif isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
             module.functions.append(_function(node, module, owner=None))
         elif isinstance(node, (ast.Assign, ast.AnnAssign)):
-            module.constants.extend(_module_constant(node, module))
+            legacy_constants, canonical_constants = _module_constant(node, module)
+            module.constants.extend(legacy_constants)
+            module.canonical_constants.extend(canonical_constants)

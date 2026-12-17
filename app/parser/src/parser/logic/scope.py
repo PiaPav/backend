@@ -36,6 +36,12 @@ class Scope:
             canonical_type_parameters=set(self.canonical_type_parameters),
         )
 
+    def snapshot(self) -> "Scope":
+        """Freeze this scope and its lexical ancestors at declaration time."""
+        frozen = self.fork()
+        frozen.parent = self.parent.snapshot() if self.parent is not None else None
+        return frozen
+
     def merge_flows(self, branches: list["Scope"]) -> None:
         """Keep only bindings whose values agree on every reachable branch."""
         if not branches:
@@ -177,6 +183,22 @@ class Scope:
         scope: Scope | None = self
         while scope is not None:
             if name in scope.expression_bindings.get(id(node), ()):
+                return True
+            scope = scope.parent
+        return False
+
+    def shadows_builtin(self, name: str, node: object) -> bool:
+        """Whether a proven Python binding prevents treating a name as builtin."""
+        scope: Scope | None = self
+        while scope is not None:
+            if name in scope.expression_bindings.get(id(node), ()):
+                return True
+            if (
+                name in scope.lexical_bindings
+                or name in scope.import_suppressions
+                or name in scope.canonical_imports
+                or name in scope.internal_targets
+            ):
                 return True
             scope = scope.parent
         return False

@@ -232,6 +232,7 @@ class ModuleInfo:
     imports: list[ImportInfo] = field(default_factory=list)
     canonical_imports: list[ImportInfo] = field(default_factory=list)
     constants: list[FieldInfo] = field(default_factory=list)
+    canonical_constants: list[FieldInfo] = field(default_factory=list)
     classes: list[ClassInfo] = field(default_factory=list)
     functions: list[FunctionInfo] = field(default_factory=list)
     calls: list[CallInfo] = field(default_factory=list)

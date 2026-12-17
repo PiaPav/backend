@@ -156,7 +156,16 @@ def build_graph_v1(index: ProjectIndex) -> dict[str, Any]:
             target_ids[("function", id(function))] = function_id
             owner_structural_facts.append({"owner_id": function_id,
                                            "call_occurrences": _legacy_call_occurrences(function.calls)})
-        for constant_ordinal, constant in enumerate(module.constants, 1):
+        legacy_constant_ordinals = {
+            id(constant): ordinal
+            for ordinal, constant in enumerate(module.constants, 1)
+        }
+        next_constant_ordinal = len(legacy_constant_ordinals) + 1
+        for constant in module.canonical_constants:
+            constant_ordinal = legacy_constant_ordinals.get(id(constant))
+            if constant_ordinal is None:
+                constant_ordinal = next_constant_ordinal
+                next_constant_ordinal += 1
             constant_id = (f"constant:{path}:{constant.line or 1}:{constant.column or 0}:"
                            f"{constant.name}:{constant_ordinal}")
             nodes.append({"id": constant_id, "kind": "constant",

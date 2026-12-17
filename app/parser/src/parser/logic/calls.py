@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import ast
+import builtins
 from collections.abc import Iterable
 from typing import Any
 
@@ -198,6 +199,9 @@ class _ExpressionBindingVisitor(ast.NodeVisitor):
 
 
 TargetRef = tuple[str, int]
+_BUILTIN_CALL_NAMES = frozenset(
+    name for name, value in vars(builtins).items() if callable(value)
+)
 
 
 class CallResolver:
@@ -221,6 +225,7 @@ class CallResolver:
             )
             if item.node is not None
         }
+        self.declaration_scopes: dict[int, Scope] = {}
         self.effective_modules = index.by_module
         self.semantic_modules = {module.module for module in modules}
 
@@ -354,6 +359,7 @@ class CallResolver:
                 (parameter_names | binding_visitor.bindings)
                 - binding_visitor.declared_external
             )
+            type_parameters: set[str] = set()
             if canonical:
                 type_parameters = self._type_parameter_names(function.node)
                 if owner is not None and owner.node is not None:
@@ -361,13 +367,46 @@ class CallResolver:
                 scope.lexical_bindings.update(type_parameters)
                 scope.canonical_type_parameters.update(type_parameters)
             self._prepare_expression_bindings(function.node.body, scope)
+            declaration_scope = self.declaration_scopes.get(id(function.node), parent)
+            annotation_scope = Scope(
+                parent=declaration_scope,
+                # Function parameters and body locals do not participate in
+                # evaluating annotations on that function declaration.
+                lexical_bindings=set(type_parameters),
+                canonical_type_parameters=set(type_parameters),
+            )
+            annotation_nodes = {
+                argument.arg: argument.annotation
+                for argument in (
+                    *function.node.args.posonlyargs,
+                    *function.node.args.args,
+                    *function.node.args.kwonlyargs,
+                )
+                if argument.annotation is not None
+            }
+            if function.node.args.vararg is not None:
+                annotation_nodes[function.node.args.vararg.arg] = function.node.args.vararg.annotation
+            if function.node.args.kwarg is not None:
+                annotation_nodes[function.node.args.kwarg.arg] = function.node.args.kwarg.annotation
             for argument in function.args:
                 if isinstance(argument.annotation, str):
                     argument_name = argument.name.lstrip("*")
-                    scope.bind_type(argument_name, argument.annotation)
-                    class_target = self._class_target_for_type(argument.annotation, module, scope)
-                    if class_target is not None:
-                        scope.bind_canonical_type(argument_name, class_target)
+                    # A variadic annotation describes each collected element,
+                    # not the tuple/dict object available under the parameter.
+                    # Keep the established legacy inference only.
+                    if canonical and argument.name.startswith("*"):
+                        continue
+                    class_target = self._class_target_for_annotation(
+                        annotation_nodes.get(argument_name), module, annotation_scope
+                    ) if canonical else None
+                    if canonical:
+                        # Do not retain an unproven annotation as a string in
+                        # canonical flow: canonical_target() would otherwise
+                        # resolve it again through the later runtime scope.
+                        if class_target is not None:
+                            scope.bind_canonical_type(argument_name, class_target)
+                    else:
+                        scope.bind_type(argument_name, argument.annotation)
             for name, annotation in (fields or {}).items():
                 scope.bind_type(f"self.{name}", annotation)
             return scope
@@ -406,19 +445,28 @@ class CallResolver:
     def _class_target_for_type(
         self, type_name: str, module: ModuleInfo, scope: Scope
     ) -> TargetRef | None:
-        root = type_name.strip("'\"").split("[", 1)[0].split(".", 1)[0]
-        if scope.is_canonical_type_parameter(root):
+        try:
+            annotation = ast.parse(type_name, mode="eval").body
+        except SyntaxError:
             return None
-        local_matches = [item for item in module.classes if item.name == type_name]
-        if len(local_matches) == 1:
-            return self._class_ref(local_matches[0])
-        imported = scope.canonical_import_for(type_name)
-        if imported and imported.local_module:
-            imported_module = self.effective_modules.get(imported.local_module)
-            candidate = self._bound_class(imported_module, imported.object_name) if imported_module else None
-            if candidate is not None:
-                return self._class_ref(candidate)
-        return None
+        return self._class_target_for_annotation(annotation, module, scope)
+
+    def _class_target_for_annotation(
+        self, annotation: ast.expr | None, module: ModuleInfo, scope: Scope
+    ) -> TargetRef | None:
+        """Resolve only a simple class annotation backed by an in-scope declaration."""
+        if isinstance(annotation, ast.Constant) and isinstance(annotation.value, str):
+            try:
+                annotation = ast.parse(annotation.value, mode="eval").body
+            except SyntaxError:
+                return None
+        if not isinstance(annotation, (ast.Name, ast.Attribute)):
+            return None
+        root = self._root_name(annotation)
+        if root is None or scope.is_canonical_type_parameter(root.id):
+            return None
+        target = self.canonical_target(annotation, module, scope, owner=None)
+        return self._class_ref_for_constructor(target)
 
     def _analyze_body(
         self,
@@ -743,6 +791,7 @@ class CallResolver:
                     scope.bind_canonical_import(name, imported)
             return
         if isinstance(statement, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+            self.declaration_scopes[id(statement)] = scope.snapshot()
             declaration = self.definitions_by_node.get(id(statement))
             if isinstance(declaration, ClassInfo):
                 scope.bind_internal(statement.name, self._constructor_ref(declaration))
@@ -1011,6 +1060,11 @@ class CallResolver:
         if isinstance(target, ast.Name):
             if scope.shadows_import(target.id, target):
                 return "dynamic"
+            if (
+                target.id in _BUILTIN_CALL_NAMES
+                and not scope.shadows_builtin(target.id, target)
+            ):
+                return "external"
             return "unresolved"
         if isinstance(target, ast.Attribute):
             return "dynamic"
