@@ -10,6 +10,7 @@ import re
 import tomllib
 
 from .errors import ProjectNotFoundError, SourceReadError, SourceSyntaxError
+from .docker_import_roots import docker_import_roots
 from .models import ModuleInfo
 
 IGNORED_DIRECTORIES = {
@@ -41,6 +42,8 @@ class _ImportRoot:
     prefix: str = ""
     preferred: bool = False
     contextual: bool = False
+    docker_only: bool = False
+    applicability: tuple[Path, ...] = ()
     fallback: bool = False
 
 
@@ -102,6 +105,13 @@ class ProjectIndex:
         roots = [_ImportRoot(Path("."))]
         roots.extend(self._setuptools_roots())
         roots.extend(self._ci_roots())
+        roots.extend(
+            _ImportRoot(
+                hint.path, contextual=True, docker_only=True,
+                applicability=hint.applicability,
+            )
+            for hint in docker_import_roots(self.root)
+        )
         roots.extend(self._flat_src_fallback_roots())
         unique: dict[tuple[str, str], _ImportRoot] = {}
         for root in roots:
@@ -111,6 +121,10 @@ class ProjectIndex:
                 root.path, root.prefix,
                 root.preferred or bool(previous and previous.preferred),
                 root.contextual or bool(previous and previous.contextual),
+                root.docker_only and (previous is None or previous.docker_only),
+                tuple(dict.fromkeys([
+                    *(previous.applicability if previous else ()), *root.applicability,
+                ])) if root.docker_only and (previous is None or previous.docker_only) else (),
                 root.fallback and (previous is None or previous.fallback),
             )
         self.import_roots = tuple(unique.values())
@@ -309,12 +323,17 @@ class ProjectIndex:
             requested = ".".join(package_parts[:keep] + ([requested] if requested else []))
         candidates = tuple(
             candidate for candidate in self.import_candidates.get(requested, ())
-            if not self._candidate_roots[(requested, id(candidate))].fallback
-            or (
-                _allow_fallback
-                and current_path is not None
-                and current_path.is_relative_to(
-                    self._candidate_roots[(requested, id(candidate))].path
+            if (
+                not self._candidate_roots[(requested, id(candidate))].docker_only
+                or self._root_applies(self._candidate_roots[(requested, id(candidate))], current_path)
+            ) and (
+                not self._candidate_roots[(requested, id(candidate))].fallback
+                or (
+                    _allow_fallback
+                    and current_path is not None
+                    and current_path.is_relative_to(
+                        self._candidate_roots[(requested, id(candidate))].path
+                    )
                 )
             )
         )
@@ -350,8 +369,9 @@ class ProjectIndex:
                 if self._candidate_roots[(requested, id(module))].preferred
                 or (
                     self._candidate_roots[(requested, id(module))].contextual
-                    and current_path is not None
-                    and current_path.is_relative_to(self._candidate_roots[(requested, id(module))].path)
+                    and self._root_applies(
+                        self._candidate_roots[(requested, id(module))], current_path,
+                    )
                 )
             ]
             effective = preferred or list(candidates)
@@ -372,3 +392,10 @@ class ProjectIndex:
         ]
         match = max(candidates, key=lambda item: len(item.split(".")), default=None)
         return ModuleResolution("exact", match) if match else ModuleResolution("missing")
+
+    @staticmethod
+    def _root_applies(root: _ImportRoot, current_path: Path | None) -> bool:
+        if current_path is None:
+            return False
+        scopes = root.applicability or (root.path,)
+        return any(current_path.is_relative_to(scope) for scope in scopes)
