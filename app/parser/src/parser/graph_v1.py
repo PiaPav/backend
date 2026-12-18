@@ -114,7 +114,7 @@ def build_graph_v1(index: ProjectIndex) -> dict[str, Any]:
                           "parent_id": file_id, "path": path, "location": _location(module, class_info.line, class_info.column)})
             edges.append({"id": f"contains:{file_id}->{class_id}", "kind": "contains", "source_id": file_id, "target_id": class_id})
             declaration_ids[id(class_info)] = class_id
-            for field in class_info.fields:
+            for field in class_info.canonical_fields:
                 field_id = f"field:{path}:{field.line or 1}:{field.column or 0}:{class_info.name}.{field.name}"
                 nodes.append({"id": field_id, "kind": "field",
                               "qualified_name": f"{module.module}.{class_info.name}.{field.name}".strip("."),

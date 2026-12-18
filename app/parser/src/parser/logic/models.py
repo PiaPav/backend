@@ -149,6 +149,7 @@ class ClassInfo:
     resolved_parents: list[ClassInfo] = field(default_factory=list)
     kind: str = "class"
     fields: list[FieldInfo] = field(default_factory=list)
+    canonical_fields: list[FieldInfo] = field(default_factory=list)
     methods: list[FunctionInfo] = field(default_factory=list)
     decorators: list[str] = field(default_factory=list)
     abstract_methods: set[str] = field(default_factory=set)

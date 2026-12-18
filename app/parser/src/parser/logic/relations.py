@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import ast
 
+from .definitions import is_canonical_instance_method
 from .models import ClassInfo, FieldAccessInfo, FieldInfo, ImportInfo, ModuleInfo, TypeReferenceInfo
 from .project_index import ProjectIndex
 
@@ -39,6 +40,35 @@ class _FieldAccessVisitor(ast.NodeVisitor):
 
     def visit_Lambda(self, node: ast.Lambda) -> None:
         return
+
+    def _visit_comprehension(self, node: ast.AST) -> None:
+        # The first iterable is evaluated in the containing scope.  Each
+        # target then applies to its filters, following iterables and result.
+        generators = node.generators
+        self.visit(generators[0].iter)
+        if any(
+            isinstance(item, ast.Name)
+            and item.id == "self"
+            and isinstance(item.ctx, ast.Store)
+            for generator in generators
+            for item in ast.walk(generator.target)
+        ):
+            return
+        for index, generator in enumerate(generators):
+            if index:
+                self.visit(generator.iter)
+            for condition in generator.ifs:
+                self.visit(condition)
+        if isinstance(node, ast.DictComp):
+            self.visit(node.key)
+            self.visit(node.value)
+        else:
+            self.visit(node.elt)
+
+    visit_ListComp = _visit_comprehension
+    visit_SetComp = _visit_comprehension
+    visit_DictComp = _visit_comprehension
+    visit_GeneratorExp = _visit_comprehension
 
 
 class _ConditionalBindingVisitor(ast.NodeVisitor):
@@ -233,7 +263,7 @@ class RelationResolver:
                         module, class_info, "base", node, class_info.line,
                         class_info,
                     )
-                for field in class_info.fields:
+                for field in class_info.canonical_fields:
                     if field.annotation_node is not None:
                         self._add_expression(
                             module, field, "field_type", field.annotation_node,
@@ -247,9 +277,9 @@ class RelationResolver:
                 self._field_accesses(module, class_info)
 
     def _field_accesses(self, module: ModuleInfo, owner: ClassInfo) -> None:
-        names = {field.name: field for field in owner.fields}
+        names = {field.name: field for field in owner.canonical_fields}
         for method in owner.methods:
-            if method.node is None:
+            if method.node is None or not is_canonical_instance_method(method.node):
                 continue
             visitor = _FieldAccessVisitor(names)
             for statement in method.node.body:

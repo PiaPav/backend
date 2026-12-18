@@ -59,9 +59,15 @@ references but do not enter these counts. Synthetic constructors are excluded.
 Metrics processes semantics 6 and 7 without reading `body`; semantics 7 makes
 that boundary explicit by prohibiting the mirror in the file DTO.
 
-Declared `self.<field>` reads produce occurrence-level `accesses_field` edges;
-nested functions, classes and lambdas are excluded from the enclosing method.
-The legacy serializer remains unchanged.
+Canonical instance fields include single-target assignments and annotated
+assignments to `self.<field>` in the bodies of direct instance methods, not
+just `__init__`. Earlier class-body and supported constructor declarations
+keep their existing field IDs. For new declarations and canonical field
+accesses, methods must have `self` as their first positional parameter and
+must not rebind it; recognized static, class and property methods are excluded.
+Nested scopes do not declare fields for the enclosing method. The canonical
+`accesses_field` edges are occurrence-level and do not yet distinguish reads
+from writes. The legacy serializer remains unchanged.
 Executable declaration expressions (defaults, annotations, class keywords and
 class-suite expressions) use the surrounding file/callable owner. Bodies of
 nested functions and lambdas are intentionally not attributed to that owner
