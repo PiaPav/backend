@@ -12,6 +12,7 @@ import tomllib
 from .errors import ProjectNotFoundError, SourceReadError, SourceSyntaxError
 from .docker_import_roots import docker_import_roots
 from .models import ModuleInfo
+from .workflow_import_roots import workflow_import_roots
 
 IGNORED_DIRECTORIES = {
     "__pycache__",
@@ -208,62 +209,10 @@ class ProjectIndex:
             return []
         result: list[_ImportRoot] = []
         for path in sorted([*workflows.glob("*.yml"), *workflows.glob("*.yaml")]):
-            try:
-                lines = path.read_text(encoding="utf-8").splitlines()
-            except (OSError, UnicodeError):
-                continue
-            block_indent: int | None = None
-            for line_index, line in enumerate(lines):
-                indent = len(line) - len(line.lstrip())
-                if block_indent is not None:
-                    if not line.strip() or indent > block_indent:
-                        continue
-                    block_indent = None
-                block_match = re.fullmatch(
-                    r"(\s*)(-\s*)?[^:#]+:\s*[|>]"
-                    r"(?:[1-9][+-]?|[+-][1-9]?)?\s*(?:#.*)?",
-                    line,
-                )
-                if block_match:
-                    block_indent = len(block_match.group(1)) + len(block_match.group(2) or "")
-                    continue
-                match = re.fullmatch(
-                    r"\s*(?:-\s*)?run:\s*['\"]?([^'\"]+)['\"]?\s*", line,
-                )
-                if not match:
-                    continue
-                command = match.group(1).strip()
-                if any(token in command for token in (";", "&&", "||", "|", "$", "`", "<", ">")):
-                    continue
-                words = command.split()
-                script: str | None = None
-                if len(words) == 2 and re.fullmatch(r"python(?:3(?:\.\d+)?)?", words[0]):
-                    script = words[1]
-                elif words and words[0] == "pyinstaller":
-                    positional = [word for word in words[1:] if not word.startswith("-")]
-                    if len(positional) == 1:
-                        script = positional[0]
-                if not script or not script.endswith(".py"):
-                    continue
-                working_directory = Path(".")
-                for following in lines[line_index + 1:]:
-                    following_indent = len(following) - len(following.lstrip())
-                    directory_match = re.fullmatch(
-                        r"\s*working-directory:\s*['\"]?([^'\"]+)['\"]?\s*",
-                        following,
-                    )
-                    if directory_match:
-                        working_directory = Path(directory_match.group(1).strip())
-                        break
-                    if following.strip() and following_indent <= indent:
-                        break
-                if (working_directory.is_absolute() or ".." in working_directory.parts
-                        or not (self.root / working_directory).is_dir()):
-                    continue
-                relative = working_directory / script
-                if relative.is_absolute() or ".." in relative.parts or not (self.root / relative).is_file():
-                    continue
-                result.append(_ImportRoot(relative.parent, contextual=True))
+            result.extend(
+                _ImportRoot(root, contextual=True)
+                for root in workflow_import_roots(self.root, path)
+            )
         return result
 
     @staticmethod
