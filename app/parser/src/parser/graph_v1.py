@@ -74,7 +74,11 @@ def _legacy_mapping_call_occurrences(call: dict[str, Any]) -> int:
     )
 
 
-def build_graph_v1(index: ProjectIndex) -> dict[str, Any]:
+def build_graph_v1(
+    index: ProjectIndex, *, parser_semantics_version: int = PARSER_SEMANTICS_VERSION,
+) -> dict[str, Any]:
+    if type(parser_semantics_version) is not int or parser_semantics_version not in {7, 8}:
+        raise ValueError("parser_semantics_version must be 7 or 8")
     nodes: list[dict[str, Any]] = []
     edges: list[dict[str, Any]] = []
     callsites: list[dict[str, Any]] = []
@@ -229,12 +233,16 @@ def build_graph_v1(index: ProjectIndex) -> dict[str, Any]:
                 kind = "inherits" if fact.role == "base" else "field_type"
                 edges.append({"id": f"{kind}:{owner_id}->{target_id}:{reference_ordinal}",
                               "kind": kind, "source_id": owner_id, "target_id": target_id})
-        for ordinal, access in enumerate(module.field_accesses, 1):
+        accesses = (
+            module.field_accesses if parser_semantics_version == 8
+            else [access for access in module.field_accesses if access.access_mode == "read"]
+        )
+        for ordinal, access in enumerate(accesses, 1):
             source_id = declaration_ids[id(access.method)]
             target_id = declaration_ids[id(access.field)]
             edges.append({"id": f"accesses_field:{source_id}->{target_id}:{access.line or 1}:{access.column or 0}:{ordinal}",
                            "kind": "accesses_field", "source_id": source_id, "target_id": target_id,
-                           "access_mode": "read",
+                            "access_mode": access.access_mode,
                            "location": _location(module, access.line, access.column)})
     aggregates: Counter[tuple[str, str, str]] = Counter()
     ordinal = 0
@@ -278,7 +286,7 @@ def build_graph_v1(index: ProjectIndex) -> dict[str, Any]:
          "path": shadowed.relative_path.as_posix(), "effective_path": effective.relative_path.as_posix()}
         for name, shadowed, effective in index.shadowed_modules
     ]
-    graph: dict[str, Any] = {"schema_version": 1, "parser_semantics_version": PARSER_SEMANTICS_VERSION,
+    graph: dict[str, Any] = {"schema_version": 1, "parser_semantics_version": parser_semantics_version,
                               "project": {"fingerprint": ""}, "nodes": nodes, "edges": edges,
                               "callsites": callsites, "type_references": type_references,
                               "import_references": import_references,

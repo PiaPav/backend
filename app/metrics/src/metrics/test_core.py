@@ -176,7 +176,7 @@ def test_historical_semantics_are_rejected_by_metrics_gate(tmp_path: Path, seman
     graph["parser_semantics_version"] = semantics
     graph.pop("body", None)
     _refingerprint(graph)
-    message = rf"Unsupported parser_semantics_version: {semantics}; metrics supports 6 and 7 only"
+    message = rf"Unsupported parser_semantics_version: {semantics}; metrics supports 6, 7, and 8 only"
     with pytest.raises(ValueError, match=message):
         calculate_graph_metrics(graph)
     path = tmp_path / "graph.json"
@@ -243,11 +243,14 @@ def test_bad_json_root_and_schema_are_rejected(tmp_path: Path, payload: bytes, m
 
 def test_future_semantics_is_rejected(tmp_path: Path) -> None:
     graph = _graph()
-    graph["parser_semantics_version"] = 8
+    graph["parser_semantics_version"] = 9
     _refingerprint(graph)
     path = tmp_path / "graph.json"
     _write_graph(path, graph)
-    with pytest.raises(ValueError, match="Unsupported parser_semantics_version"):
+    with pytest.raises(
+        ValueError,
+        match=r"Unsupported parser_semantics_version: 9; metrics supports 6, 7, and 8 only",
+    ):
         load_graph(path)
 
 
@@ -464,6 +467,28 @@ def test_explicit_and_implicit_read_accesses_produce_identical_metrics_and_lcom(
     explicit_metrics = calculate_graph_metrics(explicit)
     assert explicit_metrics == historical_metrics
     assert explicit_metrics["object_oriented"]["classes"] == historical_metrics["object_oriented"]["classes"]
+
+
+@pytest.mark.parametrize(
+    "first_mode,expected_lcom", [("read", 0.0), ("read_write", 0.0), ("write", 1.0)],
+)
+def test_semantics8_lcom_uses_reads_and_read_writes_but_not_writes(
+    first_mode: str, expected_lcom: float,
+) -> None:
+    graph = _graph(semantics=8)
+    access = next(edge for edge in graph["edges"] if edge["kind"] == "accesses_field")
+    access["access_mode"] = first_mode
+    graph["edges"].append(_edge(
+        "access:A.two:x", "accesses_field", "method:A.two", "field:A.x",
+        access_mode="read",
+    ))
+    _refingerprint(graph)
+
+    rows = {
+        row["class"]: row
+        for row in calculate_graph_metrics(graph)["object_oriented"]["classes"]
+    }
+    assert rows["pkg.a.A"]["lcom"] == expected_lcom
 
 
 def test_inheritance_cycle_and_descendant_have_unknown_depth() -> None:

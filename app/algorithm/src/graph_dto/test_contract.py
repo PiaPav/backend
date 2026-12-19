@@ -32,7 +32,7 @@ def test_fingerprint_ignores_body_fingerprint_and_collection_permutations():
 
 def test_unknown_version_and_invalid_contains_are_rejected():
     graph = _graph()
-    graph["parser_semantics_version"] = 8
+    graph["parser_semantics_version"] = 9
     with pytest.raises(ValueError, match="Unsupported"):
         validate_graph_v1(graph)
     graph = _graph()
@@ -465,6 +465,45 @@ def test_access_mode_is_optional_read_only_and_limited_to_field_accesses():
     access.pop("access_mode")
     graph["edges"][0]["access_mode"] = "read"
     with pytest.raises(ValueError, match="only allowed for accesses_field"):
+        validate_graph_v1(graph, verify_fingerprint=False)
+
+
+@pytest.mark.parametrize("mode", ["read", "write", "read_write"])
+def test_semantics8_requires_and_accepts_explicit_field_access_modes(mode):
+    graph = _semantics7_graph()
+    graph["parser_semantics_version"] = 8
+    access = {
+        "id": "access:1", "kind": "accesses_field",
+        "source_id": "method:a.py:4:4:C.read", "target_id": "field:a.py:3:4:C.value",
+        "access_mode": mode,
+    }
+    graph["edges"].append(access)
+    validate_graph_v1(graph, verify_fingerprint=False)
+    access.pop("access_mode")
+    with pytest.raises(ValueError, match="access_mode is required"):
+        validate_graph_v1(graph, verify_fingerprint=False)
+
+
+@pytest.mark.parametrize("semantics", [7, 8])
+@pytest.mark.parametrize("mode", [[], {}])
+def test_access_mode_rejects_non_string_containers(semantics, mode):
+    graph = _semantics7_graph()
+    graph["parser_semantics_version"] = semantics
+    graph["edges"].append({
+        "id": "access:1", "kind": "accesses_field",
+        "source_id": "method:a.py:4:4:C.read", "target_id": "field:a.py:3:4:C.value",
+        "access_mode": mode,
+    })
+
+    with pytest.raises(ValueError, match="access_mode is invalid"):
+        validate_graph_v1(graph, verify_fingerprint=False)
+
+
+def test_semantics8_keeps_body_banned():
+    graph = _semantics7_graph()
+    graph["parser_semantics_version"] = 8
+    graph["body"] = []
+    with pytest.raises(ValueError, match="body is not allowed"):
         validate_graph_v1(graph, verify_fingerprint=False)
 
 

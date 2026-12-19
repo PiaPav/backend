@@ -214,6 +214,7 @@ class TypeReferenceInfo:
 class FieldAccessInfo:
     method: FunctionInfo
     field: FieldInfo
+    access_mode: str = "read"
     file: Path | None = None
     line: int | None = None
     column: int | None = None

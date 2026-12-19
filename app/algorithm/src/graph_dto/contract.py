@@ -141,15 +141,15 @@ def validate_graph_v1(graph: Mapping[str, Any], *, verify_fingerprint: bool = Tr
         _error("root must be an object")
     if type(graph.get("schema_version")) is not int or graph["schema_version"] != 1:
         _error(f"Unsupported schema_version {graph.get('schema_version')!r}")
-    if type(graph.get("parser_semantics_version")) is not int or graph["parser_semantics_version"] not in {1, 2, 3, 4, 5, 6, 7}:
+    if type(graph.get("parser_semantics_version")) is not int or graph["parser_semantics_version"] not in {1, 2, 3, 4, 5, 6, 7, 8}:
         _error(f"Unsupported parser_semantics_version {graph.get('parser_semantics_version')!r}")
     semantics = graph["parser_semantics_version"]
     if semantics in {1, 2, 3, 4, 5} and not isinstance(graph.get("body"), list):
         _error("body must be an array for parser semantics v1-v5")
     if semantics == 6 and "body" in graph and not isinstance(graph["body"], list):
         _error("body must be an array when present for parser semantics v6")
-    if semantics == 7 and "body" in graph:
-        _error("body is not allowed for parser semantics v7")
+    if semantics >= 7 and "body" in graph:
+        _error(f"body is not allowed for parser semantics v{semantics}")
     project = graph.get("project")
     if not isinstance(project, Mapping) or not isinstance(project.get("fingerprint"), str):
         _error("project.fingerprint is required")
@@ -240,8 +240,11 @@ def validate_graph_v1(graph: Mapping[str, Any], *, verify_fingerprint: bool = Tr
         if "access_mode" in edge:
             if kind != "accesses_field":
                 _error(f"edges[{index}].access_mode is only allowed for accesses_field")
-            if edge["access_mode"] != "read":
+            allowed_modes = {"read", "write", "read_write"} if semantics >= 8 else {"read"}
+            if type(edge["access_mode"]) is not str or edge["access_mode"] not in allowed_modes:
                 _error(f"edges[{index}].access_mode is invalid for parser semantics v{semantics}")
+        elif kind == "accesses_field" and semantics >= 8:
+            _error(f"edges[{index}].access_mode is required for parser semantics v{semantics}")
         if kind in {"calls", "awaits"}:
             if nodes[source]["kind"] not in {"file", "module", "function", "method"}:
                 _error(f"edges[{index}] {kind} source must be a call owner")

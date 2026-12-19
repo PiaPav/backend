@@ -41,7 +41,9 @@ def _save_json(value: object, output_path: Path) -> Path:
     return target
 
 
-def parse_project(source_path: Path, output_path: Path) -> Path:
+def parse_project(
+    source_path: Path, output_path: Path, *, parser_semantics_version: int = 7,
+) -> Path:
     """Analyze ``source_path`` and atomically save its canonical Graph DTO.
 
     ``starter`` deliberately remains available for existing in-memory clients.
@@ -52,7 +54,9 @@ def parse_project(source_path: Path, output_path: Path) -> Path:
     output_path = _require_path(output_path, "output_path")
     analyzer = ProjectAnalyzer(source_path)
     analyzer.analyze()
-    graph = build_graph_v1(analyzer.index)
+    graph = build_graph_v1(
+        analyzer.index, parser_semantics_version=parser_semantics_version,
+    )
     return _save_json(graph, output_path)
 
 
@@ -62,6 +66,7 @@ def parse_project_with_source_index(
     source_index_output_path: Path,
     *,
     source_index_root: str | None = None,
+    parser_semantics_version: int = 7,
 ) -> tuple[Path, Path]:
     """Analyze a project and atomically save its Graph DTO and source index.
 
@@ -80,7 +85,9 @@ def parse_project_with_source_index(
     _, source_index = analyzer.analyze_with_source_index()
     if source_index_root is not None:
         source_index["project"]["root"] = source_index_root
-    graph = build_graph_v1(analyzer.index)
+    graph = build_graph_v1(
+        analyzer.index, parser_semantics_version=parser_semantics_version,
+    )
     graph_path = _save_json(graph, graph_output_path)
     index_path = _save_json(source_index, source_index_output_path)
     return graph_path, index_path

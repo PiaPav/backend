@@ -1,7 +1,7 @@
 import json
 from pathlib import Path
 
-from parser import parse_project, starter
+from parser import parse_project, parse_project_with_source_index, starter
 
 
 def test_canonical_fields_extend_legacy_and_keep_existing_ids(tmp_path: Path) -> None:
@@ -164,3 +164,107 @@ def test_comprehension_self_target_only_shadows_its_scope(tmp_path: Path) -> Non
     ]
     assert len(accesses) == 4
     assert all(edge["access_mode"] == "read" for edge in accesses)
+
+
+def test_semantics8_field_modes_preserve_read_ids_and_source_index(tmp_path: Path) -> None:
+    source = tmp_path / "source"
+    source.mkdir()
+    (source / "model.py").write_text(
+        "class Owner:\n"
+        "    value: int\n"
+        "    other: int\n"
+        "    annotation_only: int\n"
+        "    def first(self):\n"
+        "        before = self.value\n"
+        "        self.value = self.other\n"
+        "    def second(self):\n"
+        "        seen = self.other\n"
+        "        self.value += self.other\n"
+        "        self.annotation_only: int\n"
+        "        del self.other\n",
+        encoding="utf-8",
+    )
+    default_graph_path, default_index_path = parse_project_with_source_index(
+        source, tmp_path / "default.json", tmp_path / "default-index.json",
+    )
+    explicit_graph_path, explicit_index_path = parse_project_with_source_index(
+        source, tmp_path / "explicit.json", tmp_path / "explicit-index.json",
+        parser_semantics_version=7,
+    )
+    v8_graph_path, v8_index_path = parse_project_with_source_index(
+        source, tmp_path / "v8.json", tmp_path / "v8-index.json",
+        parser_semantics_version=8,
+    )
+
+    assert default_graph_path.read_bytes() == explicit_graph_path.read_bytes()
+    assert default_index_path.read_bytes() == explicit_index_path.read_bytes() == v8_index_path.read_bytes()
+    v7 = json.loads(default_graph_path.read_text(encoding="utf-8"))
+    v8 = json.loads(v8_graph_path.read_text(encoding="utf-8"))
+    v7_reads = [edge for edge in v7["edges"] if edge["kind"] == "accesses_field"]
+    v8_reads = [
+        edge for edge in v8["edges"]
+        if edge["kind"] == "accesses_field" and edge["access_mode"] == "read"
+    ]
+    assert v8["parser_semantics_version"] == 8
+    assert [edge["id"] for edge in v8_reads] == [edge["id"] for edge in v7_reads]
+    assert sorted(edge["access_mode"] for edge in v8["edges"] if edge["kind"] == "accesses_field") == [
+        "read", "read", "read", "read", "read_write", "write",
+    ]
+    assert not any(
+        edge["location"]["line"] in {11, 12}
+        for edge in v8["edges"] if edge["kind"] == "accesses_field"
+    )
+
+
+def test_annotated_complex_targets_preserve_read_order_and_ordinals(tmp_path: Path) -> None:
+    source = tmp_path / "source"
+    source.mkdir()
+    (source / "model.py").write_text(
+        "class Owner:\n"
+        "    first: int\n"
+        "    second: int\n"
+        "    target: object\n"
+        "    def update(self):\n"
+        "        self.target[self.first]: self.second = self.first\n"
+        "        self.target[self.second]: self.first\n"
+        "        self.target: self.first\n",
+        encoding="utf-8",
+    )
+
+    v7 = json.loads(parse_project(
+        source, tmp_path / "v7.json", parser_semantics_version=7,
+    ).read_text(encoding="utf-8"))
+    v8 = json.loads(parse_project(
+        source, tmp_path / "v8.json", parser_semantics_version=8,
+    ).read_text(encoding="utf-8"))
+    expected_ids = [
+        "accesses_field:method:model.py:5:4:Owner.update->field:model.py:4:4:Owner.target:6:8:1",
+        "accesses_field:method:model.py:5:4:Owner.update->field:model.py:2:4:Owner.first:6:20:2",
+        "accesses_field:method:model.py:5:4:Owner.update->field:model.py:3:4:Owner.second:6:33:3",
+        "accesses_field:method:model.py:5:4:Owner.update->field:model.py:2:4:Owner.first:6:47:4",
+        "accesses_field:method:model.py:5:4:Owner.update->field:model.py:4:4:Owner.target:7:8:5",
+        "accesses_field:method:model.py:5:4:Owner.update->field:model.py:3:4:Owner.second:7:20:6",
+        "accesses_field:method:model.py:5:4:Owner.update->field:model.py:2:4:Owner.first:7:34:7",
+        "accesses_field:method:model.py:5:4:Owner.update->field:model.py:2:4:Owner.first:8:21:8",
+    ]
+    by_ordinal = lambda edge: int(edge["id"].rsplit(":", 1)[1])
+
+    assert [
+        edge["id"] for edge in sorted(
+            (edge for edge in v7["edges"] if edge["kind"] == "accesses_field"),
+            key=by_ordinal,
+        )
+    ] == expected_ids
+    assert [
+        edge["id"] for edge in sorted(
+            (
+                edge for edge in v8["edges"]
+                if edge["kind"] == "accesses_field" and edge["access_mode"] == "read"
+            ),
+            key=by_ordinal,
+        )
+    ] == expected_ids
+    assert not any(
+        edge["access_mode"] == "write" and edge["location"]["line"] in {7, 8}
+        for edge in v8["edges"] if edge["kind"] == "accesses_field"
+    )

@@ -66,8 +66,12 @@ keep their existing field IDs. For new declarations and canonical field
 accesses, methods must have `self` as their first positional parameter and
 must not rebind it; recognized static, class and property methods are excluded.
 Nested scopes do not declare fields for the enclosing method. The canonical
-`accesses_field` edges are occurrence-level and do not yet distinguish reads
-from writes. The legacy serializer remains unchanged.
+`accesses_field` edges are occurrence-level. The default semantics 7 publishes
+only reads. The file APIs accept `parser_semantics_version=8` to also publish
+`write` and `read_write`; a direct augmented assignment emits one
+`read_write` edge for the target. An annotation without a value and deletion
+do not emit writes. Existing read IDs and the Source Index are unchanged.
+The legacy serializer and service protocol remain unchanged.
 Executable declaration expressions (defaults, annotations, class keywords and
 class-suite expressions) use the surrounding file/callable owner. Bodies of
 nested functions and lambdas are intentionally not attributed to that owner

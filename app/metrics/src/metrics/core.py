@@ -42,9 +42,9 @@ def _load_graph_bytes(raw: bytes) -> dict[str, Any]:
     if type(data["schema_version"]) is not int or data["schema_version"] != 1:
         raise ValueError(f"Unsupported graph schema_version: {data['schema_version']!r}")
     semantics = data.get("parser_semantics_version")
-    if type(semantics) is not int or semantics not in {6, 7}:
+    if type(semantics) is not int or semantics not in {6, 7, 8}:
         raise ValueError(
-            f"Unsupported parser_semantics_version: {semantics!r}; metrics supports 6 and 7 only; "
+            f"Unsupported parser_semantics_version: {semantics!r}; metrics supports 6, 7, and 8 only; "
             "regenerate with parser.parse_project"
         )
     validate_graph_v1(data)
