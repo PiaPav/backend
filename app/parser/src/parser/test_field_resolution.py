@@ -48,6 +48,10 @@ def test_canonical_fields_extend_legacy_and_keep_existing_ids(tmp_path: Path) ->
         if edge["kind"] == "accesses_field"
     }
     assert accessed == {"model.Owner.started", "model.Owner.later"}
+    access_edges = [edge for edge in dto["edges"] if edge["kind"] == "accesses_field"]
+    assert access_edges
+    assert {edge["access_mode"] for edge in access_edges} == {"read"}
+    assert all(edge["access_mode"] != "write" for edge in access_edges)
 
 
 def test_legacy_constructor_field_keeps_priority_over_earlier_method(tmp_path: Path) -> None:
@@ -159,3 +163,4 @@ def test_comprehension_self_target_only_shadows_its_scope(tmp_path: Path) -> Non
         and nodes[edge["target_id"]]["qualified_name"] == "model.Owner.value"
     ]
     assert len(accesses) == 4
+    assert all(edge["access_mode"] == "read" for edge in accesses)

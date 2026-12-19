@@ -78,7 +78,9 @@ class MetricsGraphProjection:
                 file_edges.add((source, target))
             if kind in {"calls", "awaits"} and source in raw_nodes and target in raw_nodes:
                 weights[(source, target)] += int(edge.get("weight", 1))
-            if kind in relation_kinds and source in raw_nodes and target in raw_nodes:
+            access_mode = edge.get("access_mode", "read")
+            if kind in relation_kinds and source in raw_nodes and target in raw_nodes and (
+                    kind != "accesses_field" or access_mode == "read"):
                 source_kind, target_kind = relation_kinds[kind]
                 if raw_nodes[source].get("kind") == source_kind and raw_nodes[target].get("kind") == target_kind:
                     relations[kind].add((source, target))

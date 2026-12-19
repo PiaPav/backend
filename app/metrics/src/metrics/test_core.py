@@ -452,6 +452,20 @@ def test_object_metrics_cover_dit_noc_cbo_rfc_lcom_and_wmc() -> None:
     assert rows["app.c.C"]["lcom"] is None
 
 
+def test_explicit_and_implicit_read_accesses_produce_identical_metrics_and_lcom() -> None:
+    historical = _graph()
+    explicit = deepcopy(historical)
+    for edge in explicit["edges"]:
+        if edge["kind"] == "accesses_field":
+            edge["access_mode"] = "read"
+    _refingerprint(explicit)
+
+    historical_metrics = calculate_graph_metrics(historical)
+    explicit_metrics = calculate_graph_metrics(explicit)
+    assert explicit_metrics == historical_metrics
+    assert explicit_metrics["object_oriented"]["classes"] == historical_metrics["object_oriented"]["classes"]
+
+
 def test_inheritance_cycle_and_descendant_have_unknown_depth() -> None:
     graph = _graph()
     graph["edges"].append(_edge("inherits:A:C", "inherits", "class:A", "class:C"))

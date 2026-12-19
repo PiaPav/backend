@@ -233,8 +233,9 @@ def build_graph_v1(index: ProjectIndex) -> dict[str, Any]:
             source_id = declaration_ids[id(access.method)]
             target_id = declaration_ids[id(access.field)]
             edges.append({"id": f"accesses_field:{source_id}->{target_id}:{access.line or 1}:{access.column or 0}:{ordinal}",
-                          "kind": "accesses_field", "source_id": source_id, "target_id": target_id,
-                          "location": _location(module, access.line, access.column)})
+                           "kind": "accesses_field", "source_id": source_id, "target_id": target_id,
+                           "access_mode": "read",
+                           "location": _location(module, access.line, access.column)})
     aggregates: Counter[tuple[str, str, str]] = Counter()
     ordinal = 0
     for module in index.modules:

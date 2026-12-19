@@ -46,6 +46,20 @@ def test_projection_is_deterministic_immutable_strict_and_publicly_dispatched():
     assert graph_view_fingerprint(changed) != first["view_fingerprint"]
 
 
+def test_explicit_read_mode_does_not_change_v1_projection_shape():
+    historical = _graph()
+    explicit = deepcopy(historical)
+    for edge in explicit["edges"]:
+        if edge["kind"] == "accesses_field":
+            edge["access_mode"] = "read"
+    explicit["project"]["fingerprint"] = graph_fingerprint(explicit)
+
+    historical_view = project_objects_metrics_basis_v1(historical)
+    explicit_view = project_objects_metrics_basis_v1(explicit)
+    assert explicit_view["payload"] == historical_view["payload"]
+    assert all("access_mode" not in edge for edge in explicit_view["payload"]["edges"])
+
+
 def test_complete_object_populations_minimal_closure_and_synthetic_asymmetry():
     graph = _graph(); payload = _view()["payload"]
     source = {node["id"]: node for node in graph["nodes"]}; projected = {node["id"]: node for node in payload["nodes"]}

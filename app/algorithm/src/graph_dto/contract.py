@@ -237,6 +237,11 @@ def validate_graph_v1(graph: Mapping[str, Any], *, verify_fingerprint: bool = Tr
                 _error(f"edges[{index}] imports endpoints are invalid")
         if "location" in edge:
             _location(edge["location"], f"edges[{index}].location")
+        if "access_mode" in edge:
+            if kind != "accesses_field":
+                _error(f"edges[{index}].access_mode is only allowed for accesses_field")
+            if edge["access_mode"] != "read":
+                _error(f"edges[{index}].access_mode is invalid for parser semantics v{semantics}")
         if kind in {"calls", "awaits"}:
             if nodes[source]["kind"] not in {"file", "module", "function", "method"}:
                 _error(f"edges[{index}] {kind} source must be a call owner")

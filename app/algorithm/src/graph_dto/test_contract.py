@@ -444,6 +444,30 @@ def test_semantics2_validates_typed_reference_edge_correspondence_and_access_end
         validate_graph_v1(graph, verify_fingerprint=False)
 
 
+def test_access_mode_is_optional_read_only_and_limited_to_field_accesses():
+    graph = _semantics2_graph()
+    field_id = "field:a.py:3:4:C.value"
+    method_id = "method:a.py:4:4:C.read"
+    access = {"id": "access:1", "kind": "accesses_field", "source_id": method_id,
+              "target_id": field_id, "access_mode": "read"}
+    graph["edges"].append(access)
+
+    validate_graph_v1(graph, verify_fingerprint=False)
+    access.pop("access_mode")
+    validate_graph_v1(graph, verify_fingerprint=False)
+
+    access["access_mode"] = "write"
+    with pytest.raises(ValueError, match="access_mode is invalid"):
+        validate_graph_v1(graph, verify_fingerprint=False)
+    access["access_mode"] = "READ"
+    with pytest.raises(ValueError, match="access_mode is invalid"):
+        validate_graph_v1(graph, verify_fingerprint=False)
+    access.pop("access_mode")
+    graph["edges"][0]["access_mode"] = "read"
+    with pytest.raises(ValueError, match="only allowed for accesses_field"):
+        validate_graph_v1(graph, verify_fingerprint=False)
+
+
 @pytest.mark.parametrize(
     "mutate",
     [
