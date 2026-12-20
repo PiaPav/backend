@@ -8,7 +8,7 @@ from typing import Any, Mapping
 
 NODE_KINDS = frozenset({"file", "module", "class", "field", "function", "method", "constant"})
 CLASS_KINDS = frozenset({"class", "dataclass", "enum", "abstract"})
-EDGE_KINDS = frozenset({"contains", "imports", "inherits", "field_type", "accesses_field", "calls", "awaits"})
+EDGE_KINDS = frozenset({"contains", "imports", "inherits", "field_type", "accesses_field", "accesses_data", "calls", "awaits"})
 RESOLUTION_STATUSES = frozenset({"exact", "ambiguous", "external", "dynamic", "unresolved"})
 IMPORT_RESOLUTION_STATUSES = frozenset({"exact", "external", "unresolved"})
 CONTROL_KINDS = frozenset({
@@ -16,7 +16,7 @@ CONTROL_KINDS = frozenset({
     "if_expression", "boolean", "comprehension", "exception_handler",
 })
 OCCURRENCE_KINDS = frozenset({"statement", "return", "raise", "await", "self_attribute"})
-_COLLECTIONS = ("nodes", "edges", "callsites", "type_references", "import_references", "owner_structural_facts", "diagnostics")
+_COLLECTIONS = ("nodes", "edges", "callsites", "type_references", "import_references", "owner_structural_facts", "data_references", "diagnostics")
 
 
 def _key(value: Any) -> str:
@@ -141,7 +141,7 @@ def validate_graph_v1(graph: Mapping[str, Any], *, verify_fingerprint: bool = Tr
         _error("root must be an object")
     if type(graph.get("schema_version")) is not int or graph["schema_version"] != 1:
         _error(f"Unsupported schema_version {graph.get('schema_version')!r}")
-    if type(graph.get("parser_semantics_version")) is not int or graph["parser_semantics_version"] not in {1, 2, 3, 4, 5, 6, 7, 8}:
+    if type(graph.get("parser_semantics_version")) is not int or graph["parser_semantics_version"] not in {1, 2, 3, 4, 5, 6, 7, 8, 9}:
         _error(f"Unsupported parser_semantics_version {graph.get('parser_semantics_version')!r}")
     semantics = graph["parser_semantics_version"]
     if semantics in {1, 2, 3, 4, 5} and not isinstance(graph.get("body"), list):
@@ -150,6 +150,8 @@ def validate_graph_v1(graph: Mapping[str, Any], *, verify_fingerprint: bool = Tr
         _error("body must be an array when present for parser semantics v6")
     if semantics >= 7 and "body" in graph:
         _error(f"body is not allowed for parser semantics v{semantics}")
+    if semantics < 9 and "data_references" in graph:
+        _error(f"data_references is not allowed for parser semantics v{semantics}")
     project = graph.get("project")
     if not isinstance(project, Mapping) or not isinstance(project.get("fingerprint"), str):
         _error("project.fingerprint is required")
@@ -158,6 +160,7 @@ def validate_graph_v1(graph: Mapping[str, Any], *, verify_fingerprint: bool = Tr
         if (name != "type_references" or semantics >= 2)
         and (name != "import_references" or semantics >= 4)
         and (name != "owner_structural_facts" or semantics >= 6)
+        and (name != "data_references" or semantics >= 9)
     )
     for name in required_collections:
         if not isinstance(graph.get(name), list):
@@ -206,8 +209,10 @@ def validate_graph_v1(graph: Mapping[str, Any], *, verify_fingerprint: bool = Tr
             _error(f"edges[{index}].id is missing or duplicate")
         edges_by_id[edge_id] = edge
         kind, source, target = edge.get("kind"), edge.get("source_id"), edge.get("target_id")
-        if kind not in EDGE_KINDS: _error(f"edges[{index}].kind is invalid")
-        if source not in nodes or target not in nodes: _error(f"edges[{index}] has an unknown node reference")
+        if not isinstance(kind, str) or kind not in EDGE_KINDS: _error(f"edges[{index}].kind is invalid")
+        if (not isinstance(source, str) or not isinstance(target, str)
+                or source not in nodes or target not in nodes):
+            _error(f"edges[{index}] has an unknown node reference")
         if kind == "contains":
             if semantics >= 5 and nodes[target]["kind"] in {"file", "module"}:
                 _error(f"edges[{index}] contains target must not be a canonical root")
@@ -219,8 +224,12 @@ def validate_graph_v1(graph: Mapping[str, Any], *, verify_fingerprint: bool = Tr
                 "inherits": ("class", "class"),
                 "field_type": ("field", "class"),
                 "accesses_field": ("method", "field"),
+                "accesses_data": (("file", "function", "method"), "constant"),
             }.get(kind)
-            if expected is not None and (source_kind, target_kind) != expected:
+            if expected is not None and not (
+                (isinstance(expected[0], tuple) and source_kind in expected[0] and target_kind == expected[1])
+                or (source_kind, target_kind) == expected
+            ):
                 _error(f"edges[{index}] {kind} endpoints are invalid")
             if kind == "contains" and (source_kind, target_kind) not in {
                 ("file", "class"), ("file", "function"),
@@ -245,6 +254,8 @@ def validate_graph_v1(graph: Mapping[str, Any], *, verify_fingerprint: bool = Tr
                 _error(f"edges[{index}].access_mode is invalid for parser semantics v{semantics}")
         elif kind == "accesses_field" and semantics >= 8:
             _error(f"edges[{index}].access_mode is required for parser semantics v{semantics}")
+        if kind == "accesses_data" and semantics < 9:
+            _error(f"edges[{index}].kind is invalid for parser semantics v{semantics}")
         if kind in {"calls", "awaits"}:
             if nodes[source]["kind"] not in {"file", "module", "function", "method"}:
                 _error(f"edges[{index}] {kind} source must be a call owner")
@@ -325,6 +336,47 @@ def validate_graph_v1(graph: Mapping[str, Any], *, verify_fingerprint: bool = Tr
                     _error(f"{where}.direct_import_occurrences counts are invalid")
         if seen_fact_owners != expected_fact_owners:
             _error("owner_structural_facts must contain exactly every structural owner")
+    if semantics >= 9:
+        data_edge_ids = {identifier for identifier, edge in edges_by_id.items() if edge["kind"] == "accesses_data"}
+        referenced_data_edges: set[str] = set()
+        reference_ids: set[str] = set()
+        for index, reference in enumerate(graph["data_references"]):
+            where = f"data_references[{index}]"
+            if not isinstance(reference, Mapping): _error(f"{where} must be an object")
+            required = {"id", "owner_id", "expression", "location", "resolution", "target_id", "candidate_ids"}
+            if set(reference) != required: _error(f"{where} has invalid fields")
+            identifier = reference.get("id")
+            if not isinstance(identifier, str) or not identifier or identifier in reference_ids: _error(f"{where}.id is missing or duplicate")
+            reference_ids.add(identifier)
+            owner = reference.get("owner_id")
+            if (not isinstance(owner, str) or owner not in nodes
+                    or nodes[owner]["kind"] not in {"file", "function", "method"}
+                    or nodes[owner].get("synthetic") is True): _error(f"{where}.owner_id is invalid")
+            if not isinstance(reference.get("expression"), str) or not reference["expression"]: _error(f"{where}.expression is required")
+            _location(reference.get("location"), f"{where}.location")
+            if reference["location"]["path"] != nodes[owner]["path"]: _error(f"{where}.location path must match owner")
+            expected_prefix = (f"data_reference:{reference['location']['path']}:"
+                               f"{reference['location']['line']}:{reference['location']['column']}:")
+            if not identifier.startswith(expected_prefix): _error(f"{where}.id does not match location")
+            status, target, candidates = reference.get("resolution"), reference.get("target_id"), reference.get("candidate_ids")
+            if not isinstance(status, str) or status not in {"exact", "ambiguous", "unresolved"}: _error(f"{where}.resolution is invalid")
+            if target is not None and not isinstance(target, str):
+                _error(f"{where}.target_id must be a string or null")
+            if (not isinstance(candidates, list)
+                    or any(not isinstance(item, str) for item in candidates)):
+                _error(f"{where}.candidate_ids must be an array of strings")
+            if candidates != sorted(candidates) or len(candidates) != len(set(candidates)): _error(f"{where}.candidate_ids must be unique and sorted")
+            if any(item not in nodes or nodes[item]["kind"] != "constant" for item in candidates): _error(f"{where}.candidate_ids must reference constants")
+            edge_id = f"accesses_data:{identifier}"
+            if status == "exact":
+                if target not in nodes or nodes[target]["kind"] != "constant" or candidates: _error(f"{where} exact resolution requires one constant target")
+                edge = edges_by_id.get(edge_id)
+                if edge is None or edge["kind"] != "accesses_data" or edge["source_id"] != owner or edge["target_id"] != target or edge.get("location") != reference["location"]: _error(f"{where} exact resolution does not match its accesses_data edge")
+                referenced_data_edges.add(edge_id)
+            elif status == "ambiguous":
+                if target is not None or len(candidates) < 2: _error(f"{where} ambiguous resolution requires candidates")
+            elif target is not None or candidates: _error(f"{where} unresolved resolution cannot have targets")
+        if data_edge_ids != referenced_data_edges: _error("accesses_data edges do not match exact data references")
     observed: dict[tuple[str, str, str], int] = {}
     seen_callsites: set[str] = set()
     for index, callsite in enumerate(graph["callsites"]):

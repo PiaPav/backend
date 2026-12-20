@@ -9,6 +9,7 @@ from collections import Counter
 # from backend.app.algorithm.src.graph_dto import graph_fingerprint, validate_graph_v1, PARSER_SEMANTICS_VERSION
 # В КОНТЕЙНЕРЕ:
 from graph_dto import graph_fingerprint, validate_graph_v1, PARSER_SEMANTICS_VERSION
+from .logic.data_references import collect_data_references
 from .logic.models import FunctionComplexityFacts, ModuleInfo
 from .logic.project_index import ProjectIndex
 
@@ -77,8 +78,8 @@ def _legacy_mapping_call_occurrences(call: dict[str, Any]) -> int:
 def build_graph_v1(
     index: ProjectIndex, *, parser_semantics_version: int = PARSER_SEMANTICS_VERSION,
 ) -> dict[str, Any]:
-    if type(parser_semantics_version) is not int or parser_semantics_version not in {7, 8}:
-        raise ValueError("parser_semantics_version must be 7 or 8")
+    if type(parser_semantics_version) is not int or parser_semantics_version not in {7, 8, 9}:
+        raise ValueError("parser_semantics_version must be 7, 8, or 9")
     nodes: list[dict[str, Any]] = []
     edges: list[dict[str, Any]] = []
     callsites: list[dict[str, Any]] = []
@@ -86,6 +87,7 @@ def build_graph_v1(
     import_references: list[dict[str, Any]] = []
     owner_structural_facts: list[dict[str, Any]] = []
     declaration_ids: dict[int, str] = {}
+    constant_ids: dict[int, str] = {}
     target_ids: dict[tuple[str, int], str] = {}
     module_files = {id(module): _file_id(module) for module in index.modules}
     effective_files = {name: module_files[id(module)] for name, module in index.by_module.items()}
@@ -104,6 +106,7 @@ def build_graph_v1(
         path = module.relative_path.as_posix()
         nodes.append({"id": file_id, "kind": "file", "qualified_name": module.module,
                       "parent_id": None, "path": path, "location": _location(module, 1, 0)})
+        declaration_ids[id(module)] = file_id
         owner_structural_facts.append({
             "owner_id": file_id, "call_occurrences": _legacy_call_occurrences(module.calls),
             "direct_import_occurrences": {
@@ -175,7 +178,8 @@ def build_graph_v1(
             nodes.append({"id": constant_id, "kind": "constant",
                           "qualified_name": f"{module.module}.{constant.name}".strip("."),
                           "parent_id": file_id, "path": path,
-                          "location": _location(module, constant.line, constant.column)})
+                           "location": _location(module, constant.line, constant.column)})
+            constant_ids[id(constant)] = constant_id
             edges.append({"id": f"contains:{file_id}->{constant_id}", "kind": "contains",
                           "source_id": file_id, "target_id": constant_id})
         for imported in module.canonical_imports:
@@ -234,7 +238,7 @@ def build_graph_v1(
                 edges.append({"id": f"{kind}:{owner_id}->{target_id}:{reference_ordinal}",
                               "kind": kind, "source_id": owner_id, "target_id": target_id})
         accesses = (
-            module.field_accesses if parser_semantics_version == 8
+            module.field_accesses if parser_semantics_version >= 8
             else [access for access in module.field_accesses if access.access_mode == "read"]
         )
         for ordinal, access in enumerate(accesses, 1):
@@ -280,6 +284,15 @@ def build_graph_v1(
         edges.append({"id": f"{kind}:{source_id}->{target_id}", "kind": kind,
                       "source_id": source_id, "target_id": target_id, "weight": weight})
 
+    data_references: list[dict[str, Any]] = []
+    if parser_semantics_version >= 9:
+        data_references = collect_data_references(index, declaration_ids, constant_ids)
+        for reference in data_references:
+            if reference["resolution"] == "exact":
+                edges.append({"id": f"accesses_data:{reference['id']}", "kind": "accesses_data",
+                              "source_id": reference["owner_id"], "target_id": reference["target_id"],
+                              "location": reference["location"]})
+
     diagnostics = [
         {"id": f"shadowed_module:{name}:{shadowed.relative_path.as_posix()}",
          "kind": "shadowed_module", "status": "warning", "module": name,
@@ -292,11 +305,15 @@ def build_graph_v1(
                               "import_references": import_references,
                               "owner_structural_facts": owner_structural_facts,
                               "diagnostics": diagnostics}
+    if parser_semantics_version >= 9:
+        graph["data_references"] = data_references
     sort_key = lambda item: json.dumps(item, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
     # Nodes are emitted in deterministic containment order (file before its
     # declarations).  Sorting their complete JSON used to make newly added
     # optional payloads silently alter this public order.
-    for collection in ("edges", "callsites", "type_references", "import_references", "owner_structural_facts", "diagnostics"):
+    for collection in ("edges", "callsites", "type_references", "import_references", "owner_structural_facts", "data_references", "diagnostics"):
+        if collection not in graph:
+            continue
         graph[collection].sort(key=sort_key)
     graph["project"]["fingerprint"] = graph_fingerprint(graph)
     validate_graph_v1(graph)

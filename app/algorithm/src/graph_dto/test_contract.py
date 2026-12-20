@@ -32,7 +32,7 @@ def test_fingerprint_ignores_body_fingerprint_and_collection_permutations():
 
 def test_unknown_version_and_invalid_contains_are_rejected():
     graph = _graph()
-    graph["parser_semantics_version"] = 9
+    graph["parser_semantics_version"] = 10
     with pytest.raises(ValueError, match="Unsupported"):
         validate_graph_v1(graph)
     graph = _graph()
@@ -176,6 +176,73 @@ def test_semantics7_requires_bodyless_canonical_graph():
         invalid["body"] = body
         with pytest.raises(ValueError, match="body is not allowed"):
             validate_graph_v1(invalid, verify_fingerprint=False)
+
+
+def test_semantics9_requires_one_exact_data_edge_per_reference():
+    graph = _semantics7_graph()
+    graph["parser_semantics_version"] = 9
+    constant_id = "constant:a.py:8:0:VALUE:1"
+    graph["nodes"].append({"id": constant_id, "kind": "constant", "qualified_name": "a.VALUE",
+                           "parent_id": "file:a.py", "path": "a.py",
+                           "location": {"path": "a.py", "line": 8, "column": 0}})
+    graph["edges"].append({"id": f"contains:file:a.py->{constant_id}", "kind": "contains",
+                           "source_id": "file:a.py", "target_id": constant_id})
+    reference = {"id": "data_reference:a.py:9:4:1", "owner_id": "function:a.py:1:0:f",
+                 "expression": "VALUE", "location": {"path": "a.py", "line": 9, "column": 4},
+                 "resolution": "exact", "target_id": constant_id, "candidate_ids": []}
+    graph["data_references"] = [reference]
+    graph["edges"].append({"id": f"accesses_data:{reference['id']}", "kind": "accesses_data",
+                           "source_id": reference["owner_id"], "target_id": constant_id,
+                           "location": reference["location"]})
+    validate_graph_v1(graph, verify_fingerprint=False)
+    graph["edges"].pop()
+    with pytest.raises(ValueError, match="accesses_data"):
+        validate_graph_v1(graph, verify_fingerprint=False)
+
+
+@pytest.mark.parametrize("semantics", range(1, 9))
+def test_data_references_are_forbidden_before_semantics9(semantics):
+    graph = _graph() if semantics == 1 else _semantics7_graph()
+    graph["parser_semantics_version"] = semantics
+    if semantics < 6:
+        graph.pop("owner_structural_facts", None)
+    if semantics < 4:
+        graph.pop("import_references", None)
+    if semantics < 2:
+        graph.pop("type_references", None)
+    if semantics <= 5:
+        graph["body"] = []
+    graph["data_references"] = []
+
+    with pytest.raises(ValueError, match="data_references is not allowed"):
+        validate_graph_v1(graph, verify_fingerprint=False)
+
+
+@pytest.mark.parametrize("field,value,message", [
+    ("target_id", [], "string or null"),
+    ("candidate_ids", ["constant:a.py:8:0:VALUE:1", []], "array of strings"),
+    ("candidate_ids", [None], "array of strings"),
+])
+def test_semantics9_rejects_malformed_data_reference_targets_and_candidates(field, value, message):
+    graph = _semantics7_graph()
+    graph["parser_semantics_version"] = 9
+    graph["data_references"] = [{
+        "id": "data_reference:a.py:9:4:1", "owner_id": "function:a.py:1:0:f",
+        "expression": "VALUE", "location": {"path": "a.py", "line": 9, "column": 4},
+        "resolution": "unresolved", "target_id": None, "candidate_ids": [],
+    }]
+    graph["data_references"][0][field] = value
+
+    with pytest.raises(ValueError, match=message):
+        validate_graph_v1(graph, verify_fingerprint=False)
+
+
+@pytest.mark.parametrize("kind", [[], {}, None])
+def test_malformed_edge_kind_is_reported_as_a_contract_error(kind):
+    graph = _graph()
+    graph["edges"][0]["kind"] = kind
+    with pytest.raises(ValueError, match=r"edges\[0\]\.kind is invalid"):
+        validate_graph_v1(graph, verify_fingerprint=False)
 
 
 def test_semantics6_body_remains_an_optional_array():

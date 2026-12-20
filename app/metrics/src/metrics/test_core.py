@@ -176,7 +176,7 @@ def test_historical_semantics_are_rejected_by_metrics_gate(tmp_path: Path, seman
     graph["parser_semantics_version"] = semantics
     graph.pop("body", None)
     _refingerprint(graph)
-    message = rf"Unsupported parser_semantics_version: {semantics}; metrics supports 6, 7, and 8 only"
+    message = rf"Unsupported parser_semantics_version: {semantics}; metrics supports 6, 7, 8, and 9 only"
     with pytest.raises(ValueError, match=message):
         calculate_graph_metrics(graph)
     path = tmp_path / "graph.json"
@@ -226,6 +226,39 @@ def test_semantics7_is_accepted_and_rejects_body() -> None:
         calculate_graph_metrics(graph)
 
 
+def test_semantics9_data_references_do_not_change_metrics() -> None:
+    v8 = _graph(semantics=8)
+    for edge in v8["edges"]:
+        if edge["kind"] == "accesses_field":
+            edge["access_mode"] = "read"
+    constant_id = "constant:pkg/a.py:12:0:LIMIT:1"
+    v8["nodes"].append(_node(
+        constant_id, "constant", "pkg.a.LIMIT", "pkg/a.py",
+        parent_id="file:pkg/a.py", line=12,
+    ))
+    v8["edges"].append(_edge(
+        f"contains:{constant_id}", "contains", "file:pkg/a.py", constant_id,
+    ))
+    _refingerprint(v8)
+    v9 = deepcopy(v8)
+    v9["parser_semantics_version"] = 9
+    reference_id = "data_reference:pkg/a.py:3:0:1"
+    reference_location = _location("pkg/a.py", 3)
+    v9["data_references"] = [{
+        "id": reference_id, "owner_id": "method:A.one", "expression": "LIMIT",
+        "location": reference_location, "resolution": "exact",
+        "target_id": constant_id, "candidate_ids": [],
+    }]
+    v9["edges"].append(_edge(
+        f"accesses_data:{reference_id}", "accesses_data", "method:A.one", constant_id,
+        location=reference_location,
+    ))
+    _refingerprint(v9)
+    validate_graph_v1(v8)
+    validate_graph_v1(v9)
+    assert calculate_graph_metrics(v9) == calculate_graph_metrics(v8)
+
+
 @pytest.mark.parametrize(
     ("payload", "message"),
     [
@@ -243,13 +276,13 @@ def test_bad_json_root_and_schema_are_rejected(tmp_path: Path, payload: bytes, m
 
 def test_future_semantics_is_rejected(tmp_path: Path) -> None:
     graph = _graph()
-    graph["parser_semantics_version"] = 9
+    graph["parser_semantics_version"] = 10
     _refingerprint(graph)
     path = tmp_path / "graph.json"
     _write_graph(path, graph)
     with pytest.raises(
         ValueError,
-        match=r"Unsupported parser_semantics_version: 9; metrics supports 6, 7, and 8 only",
+        match=r"Unsupported parser_semantics_version: 10; metrics supports 6, 7, 8, and 9 only",
     ):
         load_graph(path)
 

@@ -1,4 +1,4 @@
-"""Calculate canonical project metrics from Graph DTO v1 semantics 6/7/8."""
+"""Calculate canonical project metrics from Graph DTO v1 semantics 6/7/8/9."""
 from __future__ import annotations
 
 import json
@@ -24,9 +24,9 @@ def validate_metrics_graph(graph: Mapping[str, Any]) -> None:
     if type(graph.get("schema_version")) is not int or graph.get("schema_version") != 1:
         raise ValueError(f"Unsupported graph schema_version: {graph.get('schema_version')!r}")
     semantics = graph.get("parser_semantics_version")
-    if type(semantics) is not int or semantics not in {6, 7, 8}:
+    if type(semantics) is not int or semantics not in {6, 7, 8, 9}:
         raise ValueError(
-            f"Unsupported parser_semantics_version: {semantics!r}; metrics supports 6, 7, and 8 only; "
+            f"Unsupported parser_semantics_version: {semantics!r}; metrics supports 6, 7, 8, and 9 only; "
             "regenerate with parser.parse_project"
         )
     validate_graph_v1(graph)
