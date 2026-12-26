@@ -1,0 +1,26 @@
+schema_version: 1
+project_id: coupled_class
+project_version: 1.0.0
+description: A class that combines order processing and building access.
+expected_findings:
+  - id: ISSUE-001
+    category: coupled_class
+    severity_min: low
+    severity_max: medium
+    locations: [operations.py]
+    evidence:
+      nodes: []
+      relations: []
+      source:
+        - OperationsDesk depends on the concrete OrderStore, ReceiptLog, DoorPanel and ShiftLog types (CBO basis).
+        - close_order, open_site and close_site dispatch to distinct collaborator methods, including save, total, record, unlock and lock (RFC basis).
+        - The class declares separate workflows, including guarded open_site and close_site methods (WMC basis).
+        - close_order uses only orders and receipts; open_site and close_site use only doors and shifts (weak cohesion).
+    acceptable_meanings:
+      - service coupling and weak cohesion in OperationsDesk
+      - связанность с несколькими сервисами и слабая когезия класса OperationsDesk
+    required_data: {graph: false, metrics: false, source: true}
+    forbidden_claims:
+      - exact measured CBO, RFC, WMC or LCOM values
+      - a cyclic dependency between the collaborator modules
+additional_findings_policy: require_evidence

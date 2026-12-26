@@ -1,0 +1,17 @@
+schema_version: 1
+judge_config_version: 1.1.0
+judge:
+  enabled: false
+  url: null
+  model: null
+  api_key_env: BENCHMARK_JUDGE_API_KEY
+  temperature: 0.1
+  timeout_seconds: 120
+  max_transport_retries: 2
+  evaluations_per_finding: 3
+  confidence_threshold: 0.7
+  prompt:
+    path: benchmarks/prompts/judge.md
+    version: 0.2.0
+    calibration_status: uncalibrated
+    sha256: 368de67818ed99aefa3f5f83e7b7dd4c5107c047631698e2064fdabae56f09ec

@@ -1,0 +1,31 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "Saved finding adjudication result v1",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["detection", "matched_issue_id", "novel", "quality"],
+  "properties": {
+    "detection": {"enum": ["match", "no_match", "uncertain"]},
+    "matched_issue_id": {"type": ["string", "null"], "minLength": 1},
+    "novel": {"type": "boolean"},
+    "quality": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["factual", "evidence", "location", "severity", "recommendation"],
+      "properties": {
+        "factual": {"type": ["integer", "null"], "minimum": 0, "maximum": 2},
+        "evidence": {"type": ["integer", "null"], "minimum": 0, "maximum": 2},
+        "location": {"type": ["integer", "null"], "minimum": 0, "maximum": 2},
+        "severity": {"type": ["integer", "null"], "minimum": 0, "maximum": 2},
+        "recommendation": {"type": ["integer", "null"], "minimum": 0, "maximum": 2}
+      }
+    }
+  },
+  "allOf": [
+    {"if": {"properties": {"detection": {"const": "match"}}},
+     "then": {"properties": {"matched_issue_id": {"type": "string"}, "novel": {"const": false}}},
+     "else": {"properties": {"matched_issue_id": {"type": "null"}}}},
+    {"if": {"properties": {"novel": {"const": true}}},
+     "then": {"properties": {"detection": {"const": "no_match"}}}}
+  ]
+}

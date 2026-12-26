@@ -1,0 +1,11 @@
+schema_version: 1
+followups_version: 1.0.0
+followups:
+  followup-single-location:
+    id: followup-single-location
+    configuration_version: 1.0.0
+    repeats: 5
+    prompt:
+      path: benchmarks/prompts/followup-single-location.md
+      version: 1.0.0
+      sha256: 81811f872cd0c87799aa10e3b1081ef0681ffa36672676de3a9dd773f2d16f0b

@@ -1,0 +1,13 @@
+[build-system]
+requires = ["setuptools>=75"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "git-repo-downloader"
+version = "0.1.1"
+description = "Async snapshots of public GitHub and GitLab repositories"
+requires-python = ">=3.13"
+dependencies = ["httpx>=0.28,<1", "aiofiles>=24.1,<26"]
+
+[tool.setuptools]
+py-modules = ["__init__", "git_repo_downloader", "_providers", "_archive"]
